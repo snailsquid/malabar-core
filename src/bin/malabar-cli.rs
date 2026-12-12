@@ -256,8 +256,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let policy = Arc::new(AllowAllPolicy);
 
     let mut host_admins = HashSet::new();
-    host_admins.insert("alice".to_string());
-    host_admins.insert("host".to_string());
+    host_admins.insert(("cli".to_string(), "alice".to_string()));
+    host_admins.insert(("cli".to_string(), "host".to_string()));
 
     let engine = Arc::new(MalabarEngine::new(
         persistence,

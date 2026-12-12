@@ -128,7 +128,7 @@ async fn example_greeter_plugin_end_to_end_with_sqlite_and_dm_secret_handoff() {
         registry,
         Arc::new(AllowAllPolicy),
         EngineConfig {
-            host_admins: ["host".into()].into_iter().collect(),
+            host_admins: [("e2e".into(), "host".into())].into_iter().collect(),
             secrets: Some(secrets.clone()),
         },
     );

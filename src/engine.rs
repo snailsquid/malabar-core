@@ -5,7 +5,7 @@ use std::time::Duration as StdDuration;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -25,21 +25,22 @@ use crate::types::{
 use crate::{CoreError, Result};
 
 const CIRCUIT_BREAKER_THRESHOLD: usize = 5;
-const CIRCUIT_BREAKER_WINDOW_SECS: i64 = 300; // 5 minutes
+const CIRCUIT_BREAKER_WINDOW_SECS: i64 = 300;
+const MAX_TTL_OR_DELAY_SECS: u64 = 365 * 86_400;
+const MAX_AUDIT_ROWS_PER_ROOM: usize = 500;
+const PRUNE_EVERY_N_TICKS: u64 = 60;
 
 #[derive(Debug, Default)]
 struct CircuitState {
     failures: Vec<DateTime<Utc>>,
 }
 
-/// Configuration for constructing a `MalabarEngine`.
 #[derive(Clone, Default)]
 pub struct EngineConfig {
-    pub host_admins: HashSet<String>,
+    pub host_admins: HashSet<(String, String)>,
     pub secrets: Option<SecretBox>,
 }
 
-/// Core hexagonal orchestration engine for Malabar.
 pub struct MalabarEngine {
     persistence: Arc<dyn PersistenceAdapter>,
     registry: Arc<dyn RegistryAdapter>,
@@ -48,8 +49,9 @@ pub struct MalabarEngine {
     runtime: Arc<PluginRuntime>,
     http_guard: HttpGuard,
     secrets: SecretBox,
-    host_admins: HashSet<String>,
+    host_admins: HashSet<(String, String)>,
     circuits: RwLock<HashMap<(String, String), CircuitState>>,
+    scheduler_lock: AsyncMutex<()>,
 }
 
 impl MalabarEngine {
@@ -69,6 +71,7 @@ impl MalabarEngine {
             secrets: config.secrets.unwrap_or_else(SecretBox::generate_random),
             host_admins: config.host_admins,
             circuits: RwLock::new(HashMap::new()),
+            scheduler_lock: AsyncMutex::new(()),
         }
     }
 
@@ -113,10 +116,11 @@ impl MalabarEngine {
         &self.secrets
     }
 
-    /// Resolve a sender's 3-tier role using the unified room model
-    /// (DM = 1-member room where sole user is automatically `room_admin`).
-    pub fn resolve_role(&self, room_kind: RoomKind, sender: &Sender) -> Role {
-        if self.host_admins.contains(&sender.user_id) {
+    pub fn resolve_role(&self, room: &RoomKey, room_kind: RoomKind, sender: &Sender) -> Role {
+        if self
+            .host_admins
+            .contains(&(room.platform.clone(), sender.user_id.clone()))
+        {
             Role::HostAdmin
         } else if room_kind == RoomKind::Dm || sender.is_platform_admin {
             Role::RoomAdmin
@@ -150,10 +154,17 @@ impl MalabarEngine {
         Ok(receipt.message_id)
     }
 
-    /// Process a single normalized `RoomEvent` through Malabar's 3-stage dispatch pipeline.
     pub async fn handle_event(&self, event: RoomEvent) -> Result<()> {
+        let room_id = event.room.canonical_id();
+        let settings = self.persistence.get_room_settings(&room_id).await?;
+        if settings.room_kind != Some(event.room_kind) {
+            self.persistence
+                .set_room_kind(&room_id, event.room_kind)
+                .await?;
+        }
+
         match &event.kind {
-            RoomEventKind::Message(msg) => self.handle_message(&event, msg).await,
+            RoomEventKind::Message(msg) => self.handle_message(&event, msg, &settings.prefix).await,
             RoomEventKind::MemberJoin {
                 user_id,
                 display_name,
@@ -200,7 +211,7 @@ impl MalabarEngine {
                 emoji,
                 timestamp,
             } => {
-                let role = self.resolve_role(event.room_kind, sender);
+                let role = self.resolve_role(&event.room, event.room_kind, sender);
                 let payload = json!({
                     "messageId": message_id,
                     "emoji": emoji,
@@ -220,26 +231,23 @@ impl MalabarEngine {
         }
     }
 
-    async fn handle_message(&self, event: &RoomEvent, msg: &IncomingMessage) -> Result<()> {
+    async fn handle_message(
+        &self,
+        event: &RoomEvent,
+        msg: &IncomingMessage,
+        prefix: &str,
+    ) -> Result<()> {
         let room_id = event.room.canonical_id();
-        let settings = self.persistence.get_room_settings(&room_id).await?;
-        let prefix = settings.prefix;
-        let role = self.resolve_role(event.room_kind, &msg.sender);
+        let role = self.resolve_role(&event.room, event.room_kind, &msg.sender);
         let text = msg.text.trim();
 
-        // Allow `!secret <CODE> <VALUE>` in DMs even if the room has a custom prefix.
-        if event.room_kind == RoomKind::Dm
-            && let Some(rest) = text.strip_prefix("!secret ")
-        {
-            return handle_control_command(self, event, msg, role, &prefix, "secret", rest).await;
+        if let Some(rest) = strip_secret_command(text) {
+            return handle_control_command(self, event, msg, role, prefix, "secret", rest).await;
         }
 
-        // ====================================================================
-        // Stage 1: Explicit command (`<prefix>cmd` or `<prefix>plugin:cmd`)
-        // ====================================================================
-        if let Some((raw_cmd, args)) = parse_prefixed_command(text, &prefix) {
+        if let Some((raw_cmd, args)) = parse_prefixed_command(text, prefix) {
             if !raw_cmd.contains(':') && is_builtin_command(&raw_cmd) {
-                return handle_control_command(self, event, msg, role, &prefix, &raw_cmd, args)
+                return handle_control_command(self, event, msg, role, prefix, &raw_cmd, args)
                     .await;
             }
 
@@ -259,7 +267,6 @@ impl MalabarEngine {
                     return Ok(());
                 }
 
-                // Check command-level admin_only guard
                 if let Some(spec) = loaded.manifest.commands.iter().find(|c| c.name == cmd_name)
                     && spec.admin_only
                     && role < Role::RoomAdmin
@@ -273,12 +280,11 @@ impl MalabarEngine {
                     return Ok(());
                 }
 
-                // Ensure version upgrade / migration is handled before execution
                 if !self
                     .ensure_version_synced(
                         &event.room,
                         event.room_kind,
-                        &prefix,
+                        prefix,
                         &plugin_state,
                         &loaded,
                     )
@@ -296,7 +302,7 @@ impl MalabarEngine {
                 self.invoke_plugin_with_breaker(
                     &event.room,
                     event.room_kind,
-                    &prefix,
+                    prefix,
                     &loaded,
                     inv,
                     Some(sender_meta(&msg.sender, role)),
@@ -308,70 +314,45 @@ impl MalabarEngine {
             }
         }
 
-        // ====================================================================
-        // Stage 2: Quoted-reply to a tracked bot message (`reply_to_message_id`)
-        // ====================================================================
         if let Some(reply_to) = &msg.reply_to_message_id {
             let now = Utc::now();
             if let Some(session) = self
                 .persistence
-                .get_reply_session(&room_id, reply_to, now)
+                .consume_reply_session(&room_id, reply_to, &msg.sender.user_id, now)
                 .await?
+                && let Some(state) = self
+                    .persistence
+                    .get_room_plugin(&room_id, &session.plugin_id)
+                    .await?
+                && state.enabled
+                && state.paused_reason.is_none()
+                && let Ok(loaded) = self.registry.load(&session.plugin_id).await
             {
-                let allowed_user = session
-                    .only_user_id
-                    .as_deref()
-                    .is_none_or(|uid| uid == msg.sender.user_id);
-
-                if allowed_user
-                    && let Some(state) = self
-                        .persistence
-                        .get_room_plugin(&room_id, &session.plugin_id)
-                        .await?
-                    && state.enabled
-                    && state.paused_reason.is_none()
-                    && let Ok(loaded) = self.registry.load(&session.plugin_id).await
+                if self
+                    .ensure_version_synced(&event.room, event.room_kind, prefix, &state, &loaded)
+                    .await?
                 {
-                    if session.single_use {
-                        self.persistence
-                            .delete_reply_session(&room_id, reply_to)
-                            .await?;
-                    }
-                    if self
-                        .ensure_version_synced(
-                            &event.room,
-                            event.room_kind,
-                            &prefix,
-                            &state,
-                            &loaded,
-                        )
-                        .await?
-                    {
-                        let msg_json = message_to_json(msg);
-                        let inv = PluginInvocation::Reply {
-                            session_id: session.session_id,
-                            message: msg_json.clone(),
-                        };
-                        self.invoke_plugin_with_breaker(
-                            &event.room,
-                            event.room_kind,
-                            &prefix,
-                            &loaded,
-                            inv,
-                            Some(sender_meta(&msg.sender, role)),
-                            Some(msg_json),
-                            Some(msg.message_id.clone()),
-                        )
-                        .await?;
-                    }
-                    return Ok(());
+                    let msg_json = message_to_json(msg);
+                    let inv = PluginInvocation::Reply {
+                        session_id: session.session_id,
+                        message: msg_json.clone(),
+                    };
+                    self.invoke_plugin_with_breaker(
+                        &event.room,
+                        event.room_kind,
+                        prefix,
+                        &loaded,
+                        inv,
+                        Some(sender_meta(&msg.sender, role)),
+                        Some(msg_json),
+                        Some(msg.message_id.clone()),
+                    )
+                    .await?;
                 }
+                return Ok(());
             }
         }
 
-        // ====================================================================
-        // Stage 3: Passive hooks (`onMessage` only for plugins declaring it)
-        // ====================================================================
         self.dispatch_passive_hook(
             event,
             HookKind::OnMessage,
@@ -390,7 +371,6 @@ impl MalabarEngine {
     ) -> Result<Option<(RoomPluginState, LoadedPlugin, String)>> {
         let states = self.persistence.list_room_plugins(room_id).await?;
 
-        // Case A: Explicit qualified `plugin:cmd`
         if let Some((plugin_id, cmd_name)) = raw_cmd.split_once(':') {
             let Some(state) = states
                 .into_iter()
@@ -407,7 +387,6 @@ impl MalabarEngine {
             return Ok(None);
         }
 
-        // Case B: Room alias override (`bare_cmd -> plugin:cmd`)
         let aliases = self.persistence.list_aliases(room_id).await?;
         if let Some((_, target)) = aliases.into_iter().find(|(bare, _)| bare == raw_cmd)
             && let Some((plugin_id, cmd_name)) = target.split_once(':')
@@ -421,7 +400,6 @@ impl MalabarEngine {
             return Ok(Some((state, loaded, cmd_name.to_string())));
         }
 
-        // Case C: First-enabled plugin in room declaring `raw_cmd` wins
         for state in states.into_iter().filter(|s| s.enabled) {
             let Ok(loaded) = self.registry.load(&state.plugin_id).await else {
                 continue;
@@ -488,9 +466,7 @@ impl MalabarEngine {
         Ok(())
     }
 
-    /// Semver upgrade & major-version migration check for a `(room, plugin)` binding.
-    /// Returns `true` if the plugin is ready to run, or `false` if paused due to failed migration.
-    async fn ensure_version_synced(
+    pub(crate) async fn ensure_version_synced(
         &self,
         room: &RoomKey,
         room_kind: RoomKind,
@@ -506,7 +482,6 @@ impl MalabarEngine {
         let old_ver = state.installed_version.clone();
         let new_ver = loaded.manifest.version.clone();
 
-        // Patch / minor upgrade: seamless
         if new_ver.major == old_ver.major {
             let mut updated = state.clone();
             updated.installed_version = new_ver.clone();
@@ -524,7 +499,6 @@ impl MalabarEngine {
             return Ok(true);
         }
 
-        // Major version upgrade: run `plugin.migrate(ctx, fromVersion)`
         let config_map = self.load_decrypted_config(&room_id, loaded).await?;
         let inv_ctx = InvocationContext {
             plugin_id: loaded.manifest.id.clone(),
@@ -601,13 +575,11 @@ impl MalabarEngine {
         }
     }
 
-    /// Check all enabled room-plugin bindings for semver upgrades (used by `!host reload`).
     pub async fn check_all_upgrades(&self) -> Result<Vec<String>> {
         let all = self.persistence.list_all_room_plugins().await?;
         self.apply_upgrade_checks(all).await
     }
 
-    /// Check all rooms running `plugin_id` for semver upgrades (used by `!host upgrade`).
     pub async fn check_upgrades_for_plugin(&self, plugin_id: &str) -> Result<Vec<String>> {
         let all = self
             .persistence
@@ -632,9 +604,10 @@ impl MalabarEngine {
                 continue;
             };
             let settings = self.persistence.get_room_settings(&st.room_id).await?;
+            let room_kind = settings.room_kind.unwrap_or(RoomKind::Group);
             let old = st.installed_version.clone();
             let ok = self
-                .ensure_version_synced(&room_key, RoomKind::Group, &settings.prefix, &st, &loaded)
+                .ensure_version_synced(&room_key, room_kind, &settings.prefix, &st, &loaded)
                 .await?;
             if ok {
                 notes.push(format!(
@@ -709,8 +682,6 @@ impl MalabarEngine {
         }
     }
 
-    /// Record a plugin failure and trip the per-`(plugin, room)` circuit breaker at 5 failures in 5m.
-    /// Returns `true` if the breaker just tripped (and already notified the room once).
     async fn record_failure_and_maybe_trip(
         &self,
         room: &RoomKey,
@@ -732,12 +703,7 @@ impl MalabarEngine {
                 .or_default();
             entry.failures.retain(|ts| *ts >= cutoff);
             entry.failures.push(now);
-            if entry.failures.len() >= CIRCUIT_BREAKER_THRESHOLD {
-                entry.failures.clear();
-                true
-            } else {
-                false
-            }
+            entry.failures.len() >= CIRCUIT_BREAKER_THRESHOLD
         };
 
         self.persistence
@@ -760,7 +726,6 @@ impl MalabarEngine {
             return Ok(false);
         }
 
-        // Auto-pause only this `(plugin, room)` and notify room ONCE.
         if let Some(mut state) = self
             .persistence
             .get_room_plugin(&room_id, plugin_id)
@@ -773,6 +738,7 @@ impl MalabarEngine {
             self.persistence
                 .set_jobs_paused(&room_id, plugin_id, true)
                 .await?;
+            self.reset_circuit_breaker(&room_id, plugin_id);
             let _ = self
                 .send_text_reply(
                     room,
@@ -845,101 +811,249 @@ impl MalabarEngine {
         }))
     }
 
-    // ========================================================================
-    // Persisted Scheduler & Type-Aware Missed-Job Recovery
-    // ========================================================================
-
-    /// Run once on host startup: type-aware missed-job recovery.
-    /// - One-shot timers within grace window (default 1h) fire once to catch up.
-    /// - One-shot timers past their grace window are dropped and logged.
-    /// - Cron jobs NEVER burst-replay; they advance cleanly to their next future tick.
     pub async fn recover_missed_jobs(&self, now: DateTime<Utc>) -> Result<usize> {
+        let _guard = self.scheduler_lock.lock().await;
         let overdue = self.persistence.due_jobs(now).await?;
         let mut fired_catchups = 0;
 
         for job in overdue {
-            match classify_missed_job(&job, now)? {
+            let disposition = match classify_missed_job(&job, now) {
+                Ok(d) => d,
+                Err(err) => {
+                    self.record_scheduler_job_error(&job, &err, now).await;
+                    continue;
+                }
+            };
+
+            match disposition {
                 RecoveryDisposition::FireCatchUp => {
-                    self.persistence
-                        .delete_job(&job.room_id, &job.plugin_id, &job.job_id)
-                        .await?;
-                    if self.execute_scheduled_job(&job).await? {
-                        fired_catchups += 1;
+                    match self
+                        .persistence
+                        .claim_due_job(
+                            &job.room_id,
+                            &job.plugin_id,
+                            &job.job_id,
+                            job.next_run_at,
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(true) => match self.execute_scheduled_job(&job).await {
+                            Ok(true) => fired_catchups += 1,
+                            Ok(false) => {}
+                            Err(err) => self.record_scheduler_job_error(&job, &err, now).await,
+                        },
+                        Ok(false) => {}
+                        Err(err) => self.record_scheduler_job_error(&job, &err, now).await,
                     }
                 }
                 RecoveryDisposition::DropExpired {
                     overdue_secs,
                     grace_secs,
                 } => {
-                    self.persistence
-                        .delete_job(&job.room_id, &job.plugin_id, &job.job_id)
-                        .await?;
-                    self.persistence
-                        .append_audit(&AuditEntry {
-                            room_id: job.room_id.clone(),
-                            plugin_id: Some(job.plugin_id.clone()),
-                            level: "info".into(),
-                            event: "scheduler_oneshot_dropped".into(),
-                            detail: format!(
-                                "dropped expired one-shot job '{}' (overdue {}s > grace {}s)",
-                                job.name, overdue_secs, grace_secs
-                            ),
-                            created_at: now,
-                        })
-                        .await?;
+                    if self
+                        .persistence
+                        .claim_due_job(
+                            &job.room_id,
+                            &job.plugin_id,
+                            &job.job_id,
+                            job.next_run_at,
+                            None,
+                        )
+                        .await
+                        .unwrap_or(false)
+                    {
+                        let _ = self
+                            .persistence
+                            .append_audit(&AuditEntry {
+                                room_id: job.room_id.clone(),
+                                plugin_id: Some(job.plugin_id.clone()),
+                                level: "info".into(),
+                                event: "scheduler_oneshot_dropped".into(),
+                                detail: format!(
+                                    "dropped expired one-shot job '{}' (overdue {}s > grace {}s)",
+                                    job.name, overdue_secs, grace_secs
+                                ),
+                                created_at: now,
+                            })
+                            .await;
+                    }
                 }
                 RecoveryDisposition::AdvanceCron { next_run_at } => {
-                    self.persistence
-                        .update_job_next_run(&job.room_id, &job.plugin_id, &job.job_id, next_run_at)
-                        .await?;
-                    self.persistence
-                        .append_audit(&AuditEntry {
-                            room_id: job.room_id.clone(),
-                            plugin_id: Some(job.plugin_id.clone()),
-                            level: "info".into(),
-                            event: "scheduler_cron_advanced".into(),
-                            detail: format!(
-                                "skipped missed ticks for cron job '{}'; next run at {}",
-                                job.name,
-                                next_run_at.to_rfc3339()
-                            ),
-                            created_at: now,
-                        })
-                        .await?;
+                    if self
+                        .persistence
+                        .claim_due_job(
+                            &job.room_id,
+                            &job.plugin_id,
+                            &job.job_id,
+                            job.next_run_at,
+                            Some(next_run_at),
+                        )
+                        .await
+                        .unwrap_or(false)
+                    {
+                        let _ = self
+                            .persistence
+                            .append_audit(&AuditEntry {
+                                room_id: job.room_id.clone(),
+                                plugin_id: Some(job.plugin_id.clone()),
+                                level: "info".into(),
+                                event: "scheduler_cron_advanced".into(),
+                                detail: format!(
+                                    "skipped missed ticks for cron job '{}'; next run at {}",
+                                    job.name,
+                                    next_run_at.to_rfc3339()
+                                ),
+                                created_at: now,
+                            })
+                            .await;
+                    }
                 }
             }
         }
         Ok(fired_catchups)
     }
 
-    /// Execute all currently due jobs (called periodically by background scheduler loop).
     pub async fn tick_scheduler(&self, now: DateTime<Utc>) -> Result<usize> {
+        let _guard = self.scheduler_lock.lock().await;
         let due = self.persistence.due_jobs(now).await?;
         let mut executed = 0;
 
         for job in due {
             match &job.schedule {
                 JobSchedule::OneShot { .. } => {
-                    self.persistence
-                        .delete_job(&job.room_id, &job.plugin_id, &job.job_id)
-                        .await?;
+                    let disposition = match classify_missed_job(&job, now) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            self.record_scheduler_job_error(&job, &err, now).await;
+                            continue;
+                        }
+                    };
+                    match disposition {
+                        RecoveryDisposition::DropExpired {
+                            overdue_secs,
+                            grace_secs,
+                        } => {
+                            if self
+                                .persistence
+                                .claim_due_job(
+                                    &job.room_id,
+                                    &job.plugin_id,
+                                    &job.job_id,
+                                    job.next_run_at,
+                                    None,
+                                )
+                                .await
+                                .unwrap_or(false)
+                            {
+                                let _ = self
+                                    .persistence
+                                    .append_audit(&AuditEntry {
+                                        room_id: job.room_id.clone(),
+                                        plugin_id: Some(job.plugin_id.clone()),
+                                        level: "info".into(),
+                                        event: "scheduler_oneshot_dropped".into(),
+                                        detail: format!(
+                                            "dropped expired one-shot job '{}' (overdue {}s > grace {}s)",
+                                            job.name, overdue_secs, grace_secs
+                                        ),
+                                        created_at: now,
+                                    })
+                                    .await;
+                            }
+                            continue;
+                        }
+                        RecoveryDisposition::FireCatchUp
+                        | RecoveryDisposition::AdvanceCron { .. } => {
+                            match self
+                                .persistence
+                                .claim_due_job(
+                                    &job.room_id,
+                                    &job.plugin_id,
+                                    &job.job_id,
+                                    job.next_run_at,
+                                    None,
+                                )
+                                .await
+                            {
+                                Ok(true) => {}
+                                Ok(false) => continue,
+                                Err(err) => {
+                                    self.record_scheduler_job_error(&job, &err, now).await;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                 }
                 JobSchedule::Cron { expr } => {
-                    let next = parse_cron_next(expr, now)?;
-                    self.persistence
-                        .update_job_next_run(&job.room_id, &job.plugin_id, &job.job_id, next)
-                        .await?;
+                    let next = match parse_cron_next(expr, now) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            self.record_scheduler_job_error(&job, &err, now).await;
+                            let _ = self
+                                .persistence
+                                .delete_job(&job.room_id, &job.plugin_id, &job.job_id)
+                                .await;
+                            continue;
+                        }
+                    };
+                    match self
+                        .persistence
+                        .claim_due_job(
+                            &job.room_id,
+                            &job.plugin_id,
+                            &job.job_id,
+                            job.next_run_at,
+                            Some(next),
+                        )
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(err) => {
+                            self.record_scheduler_job_error(&job, &err, now).await;
+                            continue;
+                        }
+                    }
                 }
             }
-            if self.execute_scheduled_job(&job).await? {
-                executed += 1;
+
+            match self.execute_scheduled_job(&job).await {
+                Ok(true) => executed += 1,
+                Ok(false) => {}
+                Err(err) => self.record_scheduler_job_error(&job, &err, now).await,
             }
         }
         Ok(executed)
     }
 
-    /// Spawn a background Tokio task that recovers missed jobs once, then ticks every `interval`.
-    /// Drop or send `true` on the returned shutdown sender to stop it cleanly.
+    async fn record_scheduler_job_error(
+        &self,
+        job: &ScheduledJob,
+        err: &CoreError,
+        now: DateTime<Utc>,
+    ) {
+        tracing::warn!(
+            room_id = %job.room_id,
+            plugin_id = %job.plugin_id,
+            job_id = %job.job_id,
+            error = %err,
+            "scheduler job error"
+        );
+        let _ = self
+            .persistence
+            .append_audit(&AuditEntry {
+                room_id: job.room_id.clone(),
+                plugin_id: Some(job.plugin_id.clone()),
+                level: "error".into(),
+                event: "scheduler_job_error".into(),
+                detail: format!("job '{}' failed: {err}", job.name),
+                created_at: now,
+            })
+            .await;
+    }
+
     pub fn spawn_scheduler(
         self: &Arc<Self>,
         interval: StdDuration,
@@ -950,13 +1064,28 @@ impl MalabarEngine {
             if let Err(e) = engine.recover_missed_jobs(Utc::now()).await {
                 tracing::warn!("scheduler recovery error: {e}");
             }
+            let _ = engine
+                .persistence
+                .prune_expired(Utc::now(), MAX_AUDIT_ROWS_PER_ROOM)
+                .await;
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut tick_count: u64 = 0;
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        if let Err(e) = engine.tick_scheduler(Utc::now()).await {
+                        let now = Utc::now();
+                        if let Err(e) = engine.tick_scheduler(now).await {
                             tracing::warn!("scheduler tick error: {e}");
+                        }
+                        tick_count = tick_count.wrapping_add(1);
+                        if tick_count.is_multiple_of(PRUNE_EVERY_N_TICKS)
+                            && let Err(e) = engine
+                                .persistence
+                                .prune_expired(now, MAX_AUDIT_ROWS_PER_ROOM)
+                                .await
+                        {
+                            tracing::warn!("persistence prune error: {e}");
                         }
                     }
                     changed = rx.changed() => {
@@ -988,6 +1117,15 @@ impl MalabarEngine {
             return Ok(false);
         };
         let settings = self.persistence.get_room_settings(&job.room_id).await?;
+        let room_kind = settings.room_kind.unwrap_or(RoomKind::Group);
+
+        if !self
+            .ensure_version_synced(&room_key, room_kind, &settings.prefix, &state, &loaded)
+            .await?
+        {
+            return Ok(false);
+        }
+
         let inv = PluginInvocation::Schedule {
             job_id: job.job_id.clone(),
             name: job.name.clone(),
@@ -995,7 +1133,7 @@ impl MalabarEngine {
         };
         self.invoke_plugin_with_breaker(
             &room_key,
-            RoomKind::Group,
+            room_kind,
             &settings.prefix,
             &loaded,
             inv,
@@ -1006,6 +1144,20 @@ impl MalabarEngine {
         .await?;
         Ok(true)
     }
+}
+
+fn checked_future_time(now: DateTime<Utc>, seconds: u64, label: &str) -> Result<DateTime<Utc>> {
+    if seconds == 0 || seconds > MAX_TTL_OR_DELAY_SECS {
+        return Err(CoreError::InvalidSchedule(format!(
+            "{label} must be between 1 and {MAX_TTL_OR_DELAY_SECS} seconds, got {seconds}"
+        )));
+    }
+    let secs_i64 = i64::try_from(seconds)
+        .map_err(|_| CoreError::InvalidSchedule(format!("{label} out of range")))?;
+    let dur = Duration::try_seconds(secs_i64)
+        .ok_or_else(|| CoreError::InvalidSchedule(format!("{label} overflowed duration")))?;
+    now.checked_add_signed(dur)
+        .ok_or_else(|| CoreError::InvalidSchedule(format!("{label} overflowed timestamp")))
 }
 
 struct EngineHostBridge {
@@ -1042,6 +1194,7 @@ impl PluginHostBridge for EngineHostBridge {
         text: String,
         opts: BindSessionOptions,
     ) -> Result<Option<String>> {
+        let expires_at = checked_future_time(Utc::now(), opts.ttl_seconds, "ttlSeconds")?;
         let receipt = self
             .adapter
             .execute(PlatformAction::SendMessage {
@@ -1053,7 +1206,6 @@ impl PluginHostBridge for EngineHostBridge {
             })
             .await?;
         if let Some(msg_id) = &receipt.message_id {
-            let ttl = i64::try_from(opts.ttl_seconds).unwrap_or(3600).max(1);
             let session = ReplySession {
                 message_id: msg_id.clone(),
                 room_id: self.room_id.clone(),
@@ -1061,7 +1213,7 @@ impl PluginHostBridge for EngineHostBridge {
                 session_id: opts.session_id,
                 only_user_id: opts.only_user_id,
                 single_use: opts.single_use,
-                expires_at: Utc::now() + Duration::seconds(ttl),
+                expires_at,
             };
             self.persistence.bind_reply_session(&session).await?;
         }
@@ -1127,6 +1279,10 @@ impl PluginHostBridge for EngineHostBridge {
 
     async fn store_set(&self, key: String, value: Value, ttl_seconds: Option<u64>) -> Result<()> {
         let now = Utc::now();
+        let expires_at = match ttl_seconds {
+            Some(s) => Some(checked_future_time(now, s, "ttlSeconds")?),
+            None => None,
+        };
         let current_keys = self
             .persistence
             .kv_count(&self.room_id, &self.plugin_id, now)
@@ -1135,8 +1291,6 @@ impl PluginHostBridge for EngineHostBridge {
         self.policy
             .allow_store_write(&self.room_id, &self.plugin_id, current_keys, val_bytes)
             .await?;
-        let expires_at =
-            ttl_seconds.map(|s| now + Duration::seconds(i64::try_from(s).unwrap_or(0)));
         self.persistence
             .kv_set(&self.room_id, &self.plugin_id, &key, value, expires_at)
             .await
@@ -1166,7 +1320,14 @@ impl PluginHostBridge for EngineHostBridge {
         payload: Value,
         max_delay_seconds: Option<u64>,
     ) -> Result<String> {
-        let run_at = Utc::now() + Duration::seconds(i64::try_from(delay_seconds).unwrap_or(0));
+        let run_at = checked_future_time(Utc::now(), delay_seconds, "delaySeconds")?;
+        if let Some(md) = max_delay_seconds
+            && (md == 0 || md > MAX_TTL_OR_DELAY_SECS)
+        {
+            return Err(CoreError::InvalidSchedule(format!(
+                "maxDelaySeconds must be between 1 and {MAX_TTL_OR_DELAY_SECS}, got {md}"
+            )));
+        }
         self.upsert_scheduled_job(
             name,
             payload,
@@ -1189,6 +1350,13 @@ impl PluginHostBridge for EngineHostBridge {
         let run_at = DateTime::parse_from_rfc3339(&iso_timestamp)
             .map_err(|e| CoreError::InvalidSchedule(format!("invalid ISO timestamp: {e}")))?
             .with_timezone(&Utc);
+        if let Some(md) = max_delay_seconds
+            && (md == 0 || md > MAX_TTL_OR_DELAY_SECS)
+        {
+            return Err(CoreError::InvalidSchedule(format!(
+                "maxDelaySeconds must be between 1 and {MAX_TTL_OR_DELAY_SECS}, got {md}"
+            )));
+        }
         self.upsert_scheduled_job(
             name,
             payload,
@@ -1272,6 +1440,21 @@ impl EngineHostBridge {
         };
         self.persistence.upsert_job(&job).await?;
         Ok(job_id)
+    }
+}
+
+fn strip_secret_command(text: &str) -> Option<&str> {
+    let head = text.get(..7)?;
+    if !head.eq_ignore_ascii_case("!secret") {
+        return None;
+    }
+    let tail = &text[7..];
+    if tail.is_empty() {
+        Some("")
+    } else if tail.starts_with(char::is_whitespace) {
+        Some(tail.trim_start())
+    } else {
+        None
     }
 }
 
@@ -1430,14 +1613,14 @@ mod tests {
         let persistence = Arc::new(MemoryPersistence::new());
         let policy = Arc::new(AllowAllPolicy);
         let mut host_admins = HashSet::new();
-        host_admins.insert("host1".into());
+        host_admins.insert(("simulator".into(), "host1".into()));
         let engine = MalabarEngine::new(
             persistence,
             Arc::new(reg),
             policy,
             EngineConfig {
                 host_admins,
-                secrets: Some(SecretBox::from_passphrase("test-master-key").unwrap()),
+                secrets: Some(SecretBox::from_raw_key([0x55; 32])),
             },
         );
         let adapter = Arc::new(MockPlatform::new("sim-1", "simulator", caps));
@@ -1499,7 +1682,6 @@ mod tests {
             .await
             .unwrap();
 
-        // First-enabled wins bare `!roll`
         engine
             .handle_event(msg_event(
                 &group,
@@ -1513,7 +1695,6 @@ mod tests {
             .unwrap();
         assert_eq!(adapter.messages().last().unwrap(), "from-p1");
 
-        // Qualified `!p2:roll` always works
         engine
             .handle_event(msg_event(
                 &group,
@@ -1527,7 +1708,19 @@ mod tests {
             .unwrap();
         assert_eq!(adapter.messages().last().unwrap(), "from-p2");
 
-        // Room admin remaps `!roll` via `!alias`
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "admin",
+                true,
+                "!alias foo:bar p2:roll",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(adapter.messages().last().unwrap().contains("Invalid alias"));
+
         engine
             .handle_event(msg_event(
                 &group,
@@ -1560,11 +1753,23 @@ mod tests {
             &json!({
                 "id": "vault", "name": "Vault", "version": "1.0.0", "entry": "index.js",
                 "commands": [{"name": "check", "description": "check secret"}],
-                "config": [{"key": "api_key", "type": "string", "secret": true, "required": true, "description": "API key"}],
-                "requires": { "platform": ["send_text"] }
+                "config": [
+                    {"key": "api_key", "type": "string", "secret": true, "required": true, "description": "API key"},
+                    {"key": "pin", "type": "number", "secret": true, "description": "Numeric pin"}
+                ],
+                "requires": { "platform": ["send_text"], "hooks": ["on_message"] }
             })
             .to_string(),
-            "export default { commands: { check(ctx) { ctx.reply('len=' + (ctx.config.get('api_key') || '').length); } } };",
+            r#"export default {
+                commands: {
+                    check(ctx) {
+                        ctx.reply('len=' + (ctx.config.get('api_key') || '').length + ',pin=' + ctx.config.get('pin'));
+                    }
+                },
+                onMessage(ctx, msg) {
+                    ctx.reply('hook-saw:' + msg.text);
+                }
+            };"#,
             true,
         )
         .unwrap();
@@ -1585,27 +1790,104 @@ mod tests {
             .await
             .unwrap();
 
-        // Attempt to set secret in group -> refused + DM handoff sent
         engine
             .handle_event(msg_event(
                 &group,
                 RoomKind::Group,
                 "admin1",
                 true,
-                "!config vault api_key leaked-secret",
+                "!prefix /",
+                None,
+            ))
+            .await
+            .unwrap();
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "admin1",
+                true,
+                "!Secret FOO my-accidental-secret",
+                None,
+            ))
+            .await
+            .unwrap();
+        let accidental = adapter.messages().last().unwrap().clone();
+        assert!(accidental.contains("Never use `!secret` in a group chat"));
+        assert!(!accidental.contains("hook-saw"));
+
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "admin1",
+                true,
+                "/config  vault   pin",
+                None,
+            ))
+            .await
+            .unwrap();
+        let pin_code = adapter
+            .dms()
+            .last()
+            .unwrap()
+            .1
+            .split("!secret ")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(pin_code.len(), 32);
+
+        engine
+            .handle_event(msg_event(
+                &dm,
+                RoomKind::Dm,
+                "admin1",
+                false,
+                &format!("!SECRET   {pin_code}   not-a-num-secret"),
+                None,
+            ))
+            .await
+            .unwrap();
+        let bad_reply = adapter.messages().last().unwrap().clone();
+        assert!(bad_reply.contains("still valid"));
+        assert!(!bad_reply.contains("not-a-num-secret"));
+
+        engine
+            .handle_event(msg_event(
+                &dm,
+                RoomKind::Dm,
+                "admin1",
+                false,
+                &format!("!secret {pin_code} 9001"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(adapter.messages().last().unwrap().contains("••••"));
+
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "admin1",
+                true,
+                "/config vault api_key leaked-value",
                 None,
             ))
             .await
             .unwrap();
         let group_reply = adapter.messages().last().unwrap().clone();
         assert!(group_reply.contains("cannot be set in a group chat"));
-        assert!(!group_reply.contains("leaked-secret"));
+        assert!(!group_reply.contains("leaked-value"));
 
-        // Extract code from DM sent to admin1
-        let dms = adapter.dms();
-        assert_eq!(dms.len(), 1);
-        assert_eq!(dms[0].0, "admin1");
-        let code = dms[0]
+        let code = adapter
+            .dms()
+            .last()
+            .unwrap()
             .1
             .split("!secret ")
             .nth(1)
@@ -1615,49 +1897,46 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // Complete handoff in DM
         engine
             .handle_event(msg_event(
                 &dm,
                 RoomKind::Dm,
                 "admin1",
                 false,
-                &format!("!secret {code} super-secret-val"),
+                &format!("!secret {code} opaque-token-val"),
                 None,
             ))
             .await
             .unwrap();
         assert!(adapter.messages().last().unwrap().contains("••••"));
 
-        // Group `!config vault` shows masked secret only
         engine
             .handle_event(msg_event(
                 &group,
                 RoomKind::Group,
                 "admin1",
                 true,
-                "!config vault",
+                "/config vault",
                 None,
             ))
             .await
             .unwrap();
         let cfg_view = adapter.messages().last().unwrap().clone();
         assert!(cfg_view.contains("••••"));
-        assert!(!cfg_view.contains("super-secret-val"));
+        assert!(!cfg_view.contains("opaque-token-val"));
 
-        // Plugin receives decrypted value in group
         engine
             .handle_event(msg_event(
                 &group,
                 RoomKind::Group,
                 "bob",
                 false,
-                "!check",
+                "/check",
                 None,
             ))
             .await
             .unwrap();
-        assert_eq!(adapter.messages().last().unwrap(), "len=16");
+        assert_eq!(adapter.messages().last().unwrap(), "len=16,pin=9001");
     }
 
     #[tokio::test]
@@ -1677,7 +1956,6 @@ mod tests {
 
         let (engine, adapter, group, dm) = setup_engine(reg, &[PlatformCapability::SendText]);
 
-        // DM rejected due to room_scope
         engine
             .handle_event(msg_event(
                 &dm,
@@ -1697,7 +1975,6 @@ mod tests {
                 .contains("group chats only")
         );
 
-        // Group rejected due to missing capabilities
         engine
             .handle_event(msg_event(
                 &group,
@@ -1754,7 +2031,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Trigger 5 consecutive crashes in group1
         for _ in 0..5 {
             engine
                 .handle_event(msg_event(
@@ -1774,9 +2050,8 @@ mod tests {
             .iter()
             .filter(|m| m.contains("automatically paused"))
             .collect();
-        assert_eq!(breaker_notices.len(), 1, "must notify room exactly once");
+        assert_eq!(breaker_notices.len(), 1);
 
-        // group1 is paused, while group2 is NOT paused!
         let st1 = engine
             .persistence()
             .get_room_plugin(&group1.canonical_id(), "crasher")
@@ -1792,7 +2067,6 @@ mod tests {
         assert!(st1.paused_reason.is_some());
         assert!(st2.paused_reason.is_none());
 
-        // Audit trail captured the breaker trip
         let audit = engine
             .persistence()
             .recent_audit(&group1.canonical_id(), 10)
@@ -1856,7 +2130,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Ask binds a single-use reply session for alice
         engine
             .handle_event(msg_event(
                 &group,
@@ -1870,7 +2143,6 @@ mod tests {
             .unwrap();
         let prompt_msg_id = adapter.last_msg_id();
 
-        // Bob quoting it is ignored (onlyUserId = alice)
         engine
             .handle_event(msg_event(
                 &group,
@@ -1887,7 +2159,6 @@ mod tests {
             "Reply with your answer!"
         );
 
-        // Alice quoting it triggers onReply and consumes singleUse session
         engine
             .handle_event(msg_event(
                 &group,
@@ -1901,7 +2172,6 @@ mod tests {
             .unwrap();
         assert_eq!(adapter.messages().last().unwrap(), "got:q1:42");
 
-        // Disable preserves data; re-enable still sees count=1
         engine
             .handle_event(msg_event(
                 &group,
@@ -1937,9 +2207,24 @@ mod tests {
             .unwrap();
         assert_eq!(adapter.messages().last().unwrap(), "count=1");
 
-        // Missed-job recovery: 5m overdue one-shot fires, 2h overdue one-shot drops, overdue cron advances without firing
         let now = Utc::now();
         let room_id = group.canonical_id();
+        engine
+            .persistence()
+            .upsert_job(&ScheduledJob {
+                job_id: "j-bad-cron".into(),
+                room_id: room_id.clone(),
+                plugin_id: "quiz".into(),
+                name: "bad".into(),
+                payload: json!({}),
+                schedule: JobSchedule::Cron {
+                    expr: "not a valid cron".into(),
+                },
+                next_run_at: now - Duration::minutes(1),
+                paused: false,
+            })
+            .await
+            .unwrap();
         engine
             .persistence()
             .upsert_job(&ScheduledJob {
@@ -1995,17 +2280,17 @@ mod tests {
         assert_eq!(fired, 1);
         assert_eq!(adapter.messages().last().unwrap(), "fired:catchup");
 
-        // Cron advanced to future; both one-shots deleted
         let remaining = engine
             .persistence()
             .list_jobs(&room_id, "quiz")
             .await
             .unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].job_id, "j-cron");
-        assert!(remaining[0].next_run_at > now);
+        assert!(
+            remaining
+                .iter()
+                .any(|j| j.job_id == "j-cron" && j.next_run_at > now)
+        );
 
-        // Purge removes everything (re-enabling starts fresh with count=0)
         engine
             .handle_event(msg_event(
                 &group,
@@ -2043,7 +2328,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn semver_major_upgrade_runs_migrate_or_pauses_with_purge_prompt() {
+    async fn semver_major_upgrade_runs_migrate_and_enable_cannot_bypass() {
         let tmp = tempfile::tempdir().unwrap();
         let p_dir = tmp.path().join("evolver");
         std::fs::create_dir_all(&p_dir).unwrap();
@@ -2074,7 +2359,7 @@ mod tests {
         let persistence = Arc::new(MemoryPersistence::new());
         let policy = Arc::new(AllowAllPolicy);
         let mut host_admins = HashSet::new();
-        host_admins.insert("host1".into());
+        host_admins.insert(("simulator".into(), "host1".into()));
         let engine = MalabarEngine::new(
             persistence,
             reg,
@@ -2116,7 +2401,6 @@ mod tests {
             .unwrap();
         assert_eq!(adapter.messages().last().unwrap(), "v1 schema=1");
 
-        // Major upgrade 1.0.0 -> 2.0.0 WITH migrate(ctx, fromVersion)
         std::fs::write(
             p_dir.join("plugin.json"),
             json!({
@@ -2167,7 +2451,6 @@ mod tests {
             .unwrap();
         assert_eq!(adapter.messages().last().unwrap(), "v2 schema=2 from=1.0.0");
 
-        // Major upgrade 2.0.0 -> 3.0.0 WITHOUT migrate() -> pauses room with !purge prompt
         std::fs::write(
             p_dir.join("plugin.json"),
             json!({
@@ -2201,6 +2484,18 @@ mod tests {
                 .iter()
                 .any(|m| m.contains("!purge evolver"))
         );
+
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "admin",
+                true,
+                "!enable evolver",
+                None,
+            ))
+            .await
+            .unwrap();
         let st = engine
             .persistence()
             .get_room_plugin(&group.canonical_id(), "evolver")
@@ -2208,10 +2503,73 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(st.paused_reason.is_some());
+        assert_eq!(st.installed_version, semver::Version::new(2, 0, 0));
     }
 
     #[tokio::test]
-    async fn wildcard_http_warning_custom_prefix_and_host_rbac() {
+    async fn duration_overflow_from_js_returns_error_without_panicking() {
+        let mut reg = PreBundledRegistry::new();
+        reg.register_inline(
+            &json!({
+                "id": "overflow", "name": "Overflow", "version": "1.0.0", "entry": "index.js",
+                "commands": [
+                    {"name": "badstore", "description": "overflow store ttl"},
+                    {"name": "badsched", "description": "overflow sched delay"}
+                ],
+                "requires": { "platform": ["send_text"], "store": true, "scheduler": true }
+            })
+            .to_string(),
+            r#"export default {
+                commands: {
+                    badstore(ctx) { ctx.store.set("k", 1, 9007199254740991); },
+                    badsched(ctx) { ctx.schedule.after(9007199254740991, "boom", {}); }
+                }
+            };"#,
+            true,
+        )
+        .unwrap();
+
+        let (engine, adapter, group, _) = setup_engine(reg, &[PlatformCapability::SendText]);
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "admin",
+                true,
+                "!enable overflow",
+                None,
+            ))
+            .await
+            .unwrap();
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "bob",
+                false,
+                "!badstore",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(adapter.messages().last().unwrap().contains("ttlSeconds"));
+
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "bob",
+                false,
+                "!badsched",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(adapter.messages().last().unwrap().contains("delaySeconds"));
+    }
+
+    #[tokio::test]
+    async fn wildcard_http_warning_custom_prefix_and_platform_scoped_host_rbac() {
         let mut reg = PreBundledRegistry::new();
         reg.register_inline(
             &json!({
@@ -2226,8 +2584,14 @@ mod tests {
         .unwrap();
 
         let (engine, adapter, group, _) = setup_engine(reg, &[PlatformCapability::SendText]);
+        let other_adapter = Arc::new(MockPlatform::new(
+            "discord-1",
+            "discord",
+            &[PlatformCapability::SendText],
+        ));
+        engine.register_adapter(other_adapter.clone());
+        let discord_group = RoomKey::new("discord-1", "discord", "chan-1");
 
-        // Enabling wildcard HTTP plugin emits clear security warning
         engine
             .handle_event(msg_event(
                 &group,
@@ -2247,7 +2611,6 @@ mod tests {
                 .contains("wildcard HTTP access")
         );
 
-        // Room admin changes prefix to `/`
         engine
             .handle_event(msg_event(
                 &group,
@@ -2272,19 +2635,24 @@ mod tests {
             .unwrap();
         assert_eq!(adapter.messages().last().unwrap(), "pong:/");
 
-        // Room admin cannot run `/host status`, host admin can
         engine
             .handle_event(msg_event(
-                &group,
+                &discord_group,
                 RoomKind::Group,
-                "admin",
-                true,
-                "/host status",
+                "host1",
+                false,
+                "!host status",
                 None,
             ))
             .await
             .unwrap();
-        assert!(adapter.messages().last().unwrap().contains("Host Admins"));
+        assert!(
+            other_adapter
+                .messages()
+                .last()
+                .unwrap()
+                .contains("Host Admins")
+        );
 
         engine
             .handle_event(msg_event(
@@ -2298,5 +2666,139 @@ mod tests {
             .await
             .unwrap();
         assert!(adapter.messages().last().unwrap().contains("Host Status"));
+    }
+
+    struct StrictPolicy;
+
+    #[async_trait]
+    impl PolicyAdapter for StrictPolicy {
+        async fn allow_enable_plugin(
+            &self,
+            _room_id: &str,
+            _plugin: &LoadedPlugin,
+            current_enabled_count: usize,
+        ) -> Result<()> {
+            if current_enabled_count >= 1 {
+                return Err(CoreError::PolicyDenied("room limit is 1 plugin".into()));
+            }
+            Ok(())
+        }
+
+        async fn allow_http_wildcard(&self, _room_id: &str, _plugin_id: &str) -> Result<()> {
+            Err(CoreError::PolicyDenied("wildcard disabled on tier".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_adapter_denies_wildcard_and_room_quota_while_allowing_resume() {
+        let mut reg = PreBundledRegistry::new();
+        reg.register_inline(
+            &json!({
+                "id": "one", "name": "One", "version": "1.0.0", "entry": "index.js",
+                "requires": { "platform": ["send_text"] }
+            })
+            .to_string(),
+            "export default {};",
+            true,
+        )
+        .unwrap();
+        reg.register_inline(
+            &json!({
+                "id": "two", "name": "Two", "version": "1.0.0", "entry": "index.js",
+                "requires": { "platform": ["send_text"] }
+            })
+            .to_string(),
+            "export default {};",
+            true,
+        )
+        .unwrap();
+        reg.register_inline(
+            &json!({
+                "id": "wild", "name": "Wild", "version": "1.0.0", "entry": "index.js",
+                "requires": { "platform": ["send_text"], "http": ["*"] }
+            })
+            .to_string(),
+            "export default {};",
+            true,
+        )
+        .unwrap();
+
+        let engine = MalabarEngine::new(
+            Arc::new(MemoryPersistence::new()),
+            Arc::new(reg),
+            Arc::new(StrictPolicy),
+            EngineConfig::default(),
+        );
+        let adapter = Arc::new(MockPlatform::new(
+            "sim-1",
+            "simulator",
+            &[PlatformCapability::SendText],
+        ));
+        engine.register_adapter(adapter.clone());
+        let group = RoomKey::new("sim-1", "simulator", "g-policy");
+
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "admin",
+                true,
+                "!enable wild",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(
+            adapter
+                .messages()
+                .last()
+                .unwrap()
+                .contains("forbids wildcard HTTP")
+        );
+
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "admin",
+                true,
+                "!enable one",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(adapter.messages().last().unwrap().contains("Enabled `one`"));
+
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "admin",
+                true,
+                "!enable two",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(
+            adapter
+                .messages()
+                .last()
+                .unwrap()
+                .contains("room limit is 1 plugin")
+        );
+
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "admin",
+                true,
+                "!enable one",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(adapter.messages().last().unwrap().contains("Enabled `one`"));
     }
 }

@@ -1,12 +1,12 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use chrono::{Duration, Utc};
 use serde_json::Value;
-use uuid::Uuid;
 
 use crate::engine::MalabarEngine;
 use crate::registry::is_valid_pinned_sha;
-use crate::secrets::{SecretBox, mask_secret};
+use crate::secrets::{SecretBox, mask_secret, random_bytes};
 use crate::types::{
     AuditEntry, ConfigFieldSpec, ConfigFieldType, DmSecretHandoff, IncomingMessage, PlatformAction,
     PlatformCapability, Role, RoomEvent, RoomKind, RoomPluginState,
@@ -21,7 +21,6 @@ pub fn is_builtin_command(cmd: &str) -> bool {
     BUILTIN_COMMANDS.contains(&cmd)
 }
 
-/// Handle a built-in chat control plane command (`!help`, `!market`, `!enable`, etc.).
 pub(crate) async fn handle_control_command(
     engine: &MalabarEngine,
     event: &RoomEvent,
@@ -51,6 +50,44 @@ pub(crate) async fn handle_control_command(
             .await?;
     }
     Ok(())
+}
+
+fn split_n_args(input: &str, max_parts: usize) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut rest = input.trim();
+    if rest.is_empty() || max_parts == 0 {
+        return parts;
+    }
+    for idx in 0..max_parts {
+        if idx + 1 == max_parts {
+            if !rest.is_empty() {
+                parts.push(rest);
+            }
+            break;
+        }
+        match rest.find(char::is_whitespace) {
+            Some(pos) => {
+                parts.push(&rest[..pos]);
+                rest = rest[pos..].trim_start();
+                if rest.is_empty() {
+                    break;
+                }
+            }
+            None => {
+                parts.push(rest);
+                break;
+            }
+        }
+    }
+    parts
+}
+
+fn is_valid_command_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
 async fn cmd_help(
@@ -248,7 +285,6 @@ async fn cmd_enable(
         Err(e) => return Ok(format!("❌ Failed to load `{plugin_id}`: {e}")),
     };
 
-    // 1. Check room_scope
     if !loaded.manifest.room_scope.allows(event.room_kind) {
         let reason = match loaded.manifest.room_scope {
             crate::types::RoomScope::GroupOnly => "group chats only (cannot be enabled in a DM)",
@@ -261,7 +297,6 @@ async fn cmd_enable(
         ));
     }
 
-    // 2. Check platform adapter capabilities
     let adapter = engine.adapter(&event.room.adapter_instance_id)?;
     let supported = adapter.capabilities();
     let missing = loaded.manifest.missing_capabilities(&supported);
@@ -277,13 +312,15 @@ async fn cmd_enable(
 
     let room_id = event.room.canonical_id();
     let existing_plugins = engine.persistence().list_room_plugins(&room_id).await?;
-    let enabled_count = existing_plugins.iter().filter(|p| p.enabled).count();
+    let enabled_count = existing_plugins
+        .iter()
+        .filter(|p| p.enabled && p.plugin_id != loaded.manifest.id)
+        .count();
     let prior = existing_plugins
         .iter()
         .find(|p| p.plugin_id == loaded.manifest.id)
         .cloned();
 
-    // 3. Policy checks
     if let Err(e) = engine
         .policy()
         .allow_enable_plugin(&room_id, &loaded, enabled_count)
@@ -317,17 +354,41 @@ async fn cmd_enable(
         ));
     }
 
-    // 4. Persist enabled state, unpause jobs, and reset circuit breaker
     let now = Utc::now();
-    let new_state = RoomPluginState {
+    let preserved_version = prior
+        .as_ref()
+        .map(|p| p.installed_version.clone())
+        .unwrap_or_else(|| loaded.manifest.version.clone());
+
+    let candidate_state = RoomPluginState {
         room_id: room_id.clone(),
         plugin_id: loaded.manifest.id.clone(),
         enabled: true,
         paused_reason: None,
-        installed_version: loaded.manifest.version.clone(),
+        installed_version: preserved_version.clone(),
         enabled_at: prior.as_ref().map(|p| p.enabled_at).unwrap_or(now),
     };
-    engine.persistence().upsert_room_plugin(&new_state).await?;
+
+    if preserved_version != loaded.manifest.version {
+        let migrated = engine
+            .ensure_version_synced(
+                &event.room,
+                event.room_kind,
+                prefix,
+                &candidate_state,
+                &loaded,
+            )
+            .await?;
+        if !migrated {
+            return Ok(String::new());
+        }
+    } else {
+        engine
+            .persistence()
+            .upsert_room_plugin(&candidate_state)
+            .await?;
+    }
+
     engine
         .persistence()
         .set_jobs_paused(&room_id, &loaded.manifest.id, false)
@@ -346,7 +407,6 @@ async fn cmd_enable(
         })
         .await?;
 
-    // 5. Detect bare-command collisions with already-enabled plugins
     let mut collision_notes = Vec::new();
     for other in &existing_plugins {
         if !other.enabled || other.plugin_id == loaded.manifest.id {
@@ -375,7 +435,6 @@ async fn cmd_enable(
         }
     }
 
-    // 6. Report any missing required config keys
     let stored_cfg: HashMap<String, Value> = engine
         .persistence()
         .get_all_config(&room_id, &loaded.manifest.id)
@@ -448,6 +507,7 @@ async fn cmd_disable(
         .persistence()
         .set_jobs_paused(&room_id, plugin_id, true)
         .await?;
+    engine.reset_circuit_breaker(&room_id, plugin_id);
     engine
         .persistence()
         .append_audit(&AuditEntry {
@@ -514,8 +574,8 @@ async fn cmd_config(
     if role < Role::RoomAdmin {
         return Ok("🔒 Only Room Admins can view or modify plugin configuration.".into());
     }
-    let parts: Vec<&str> = args.splitn(3, char::is_whitespace).collect();
-    let plugin_id = parts.first().copied().unwrap_or("").trim();
+    let parts = split_n_args(args, 3);
+    let plugin_id = parts.first().copied().unwrap_or("");
     if plugin_id.is_empty() {
         return Ok(format!(
             "Usage: `{prefix}config <plugin_id> [key] [value|--unset]`"
@@ -564,14 +624,14 @@ async fn cmd_config(
         return Ok(lines.join("\n"));
     }
 
-    let key = parts[1].trim();
+    let key = parts[1];
     let Some(spec) = loaded.manifest.config.iter().find(|c| c.key == key) else {
         return Ok(format!(
             "❌ Unknown config key `{key}` for `{plugin_id}`. Run `{prefix}config {plugin_id}` to list valid keys."
         ));
     };
 
-    let raw_value = parts.get(2).map(|s| s.trim()).unwrap_or("");
+    let raw_value = parts.get(2).copied().unwrap_or("");
     if raw_value == "--unset" {
         engine
             .persistence()
@@ -580,10 +640,9 @@ async fn cmd_config(
         return Ok(format!("✅ Unset `{plugin_id}.{key}`."));
     }
 
-    // Secret config handling: refuse in group chats -> initiate DM handoff!
     if spec.secret {
         if event.room_kind == RoomKind::Group {
-            let code = generate_handoff_code();
+            let code = generate_handoff_code()?;
             let handoff = DmSecretHandoff {
                 code: code.clone(),
                 room_id: room_id.clone(),
@@ -596,7 +655,6 @@ async fn cmd_config(
             };
             engine.persistence().create_secret_handoff(&handoff).await?;
 
-            // Try to initiate DM if the platform adapter supports DmInitiate.
             let dm_sent = if let Ok(adapter) = engine.adapter(&event.room.adapter_instance_id)
                 && adapter
                     .capabilities()
@@ -635,13 +693,15 @@ async fn cmd_config(
             ));
         }
 
-        // In a DM, encrypt directly with SecretBox.
         if raw_value.is_empty() {
             return Ok(format!(
                 "Usage in DM: `{prefix}config {plugin_id} {key} <value>`"
             ));
         }
-        let parsed = parse_config_value(spec, raw_value)?;
+        let parsed = match parse_config_value(spec, raw_value) {
+            Ok(v) => v,
+            Err(e) => return Ok(format!("❌ {e}")),
+        };
         let encrypted = engine
             .secrets()
             .encrypt_value(&room_id, plugin_id, key, &parsed)?;
@@ -660,7 +720,10 @@ async fn cmd_config(
         ));
     }
 
-    let parsed = parse_config_value(spec, raw_value)?;
+    let parsed = match parse_config_value(spec, raw_value) {
+        Ok(v) => v,
+        Err(e) => return Ok(format!("❌ {e}")),
+    };
     engine
         .persistence()
         .set_config(&room_id, plugin_id, key, parsed.clone())
@@ -684,21 +747,22 @@ async fn cmd_secret(
                 .into(),
         );
     }
-    let parts: Vec<&str> = args.splitn(2, char::is_whitespace).collect();
-    if parts.len() < 2 || parts[0].trim().is_empty() || parts[1].trim().is_empty() {
+    let parts = split_n_args(args, 2);
+    if parts.len() < 2 {
         return Ok(format!("Usage: `{prefix}secret <CODE> <value>`"));
     }
-    let code = parts[0].trim().to_ascii_uppercase();
-    let secret_val = parts[1].trim();
+    let code = parts[0].to_ascii_uppercase();
+    let secret_val = parts[1];
+    let now = Utc::now();
 
     let Some(handoff) = engine
         .persistence()
-        .consume_secret_handoff(
+        .get_secret_handoff(
             &code,
             &msg.sender.user_id,
             &event.room.adapter_instance_id,
             &event.room.platform,
-            Utc::now(),
+            now,
         )
         .await?
     else {
@@ -708,50 +772,96 @@ async fn cmd_secret(
         );
     };
 
-    let loaded = engine.registry().load(&handoff.plugin_id).await?;
-    let spec = loaded
+    let room_plugin = engine
+        .persistence()
+        .get_room_plugin(&handoff.room_id, &handoff.plugin_id)
+        .await?;
+    if !room_plugin.is_some_and(|s| s.enabled) {
+        let _ = engine
+            .persistence()
+            .consume_secret_handoff(
+                &code,
+                &msg.sender.user_id,
+                &event.room.adapter_instance_id,
+                &event.room.platform,
+                now,
+            )
+            .await;
+        return Ok(format!(
+            "❌ Plugin `{}` is no longer enabled in that room.",
+            handoff.plugin_id
+        ));
+    }
+
+    let loaded = match engine.registry().load(&handoff.plugin_id).await {
+        Ok(p) => p,
+        Err(e) => return Ok(format!("❌ Failed to load `{}`: {e}", handoff.plugin_id)),
+    };
+    let Some(spec) = loaded
         .manifest
         .config
         .iter()
         .find(|c| c.key == handoff.config_key)
-        .ok_or_else(|| {
-            CoreError::InvalidConfig(format!(
-                "config key '{}' no longer exists on '{}'",
-                handoff.config_key, handoff.plugin_id
-            ))
-        })?;
+    else {
+        return Ok(format!(
+            "❌ Config key `{}` no longer exists on `{}`.",
+            handoff.config_key, handoff.plugin_id
+        ));
+    };
 
-    let parsed = parse_config_value(spec, secret_val)?;
+    let parsed = match parse_config_value(spec, secret_val) {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(format!(
+                "❌ {e}. Your handoff code is still valid — fix the value and retry."
+            ));
+        }
+    };
+
+    let Some(consumed) = engine
+        .persistence()
+        .consume_secret_handoff(
+            &code,
+            &msg.sender.user_id,
+            &event.room.adapter_instance_id,
+            &event.room.platform,
+            now,
+        )
+        .await?
+    else {
+        return Ok("❌ Handoff code was already used or expired.".into());
+    };
+
     let encrypted = engine.secrets().encrypt_value(
-        &handoff.room_id,
-        &handoff.plugin_id,
-        &handoff.config_key,
+        &consumed.room_id,
+        &consumed.plugin_id,
+        &consumed.config_key,
         &parsed,
     )?;
     engine
         .persistence()
         .set_config(
-            &handoff.room_id,
-            &handoff.plugin_id,
-            &handoff.config_key,
+            &consumed.room_id,
+            &consumed.plugin_id,
+            &consumed.config_key,
             encrypted,
         )
         .await?;
     engine
         .persistence()
         .append_audit(&AuditEntry {
-            room_id: handoff.room_id.clone(),
-            plugin_id: Some(handoff.plugin_id.clone()),
+            room_id: consumed.room_id.clone(),
+            plugin_id: Some(consumed.plugin_id.clone()),
             level: "info".into(),
             event: "secret_updated".into(),
-            detail: format!("secret '{}' updated via DM handoff", handoff.config_key),
+            detail: format!("secret '{}' updated via DM handoff", consumed.config_key),
             created_at: Utc::now(),
         })
         .await?;
 
     Ok(format!(
         "🔒 Secret `{}.{}` saved (AES-256-GCM encrypted, displayed as `••••`). You can return to the group chat.",
-        handoff.plugin_id, handoff.config_key
+        consumed.plugin_id, consumed.config_key
     ))
 }
 
@@ -797,6 +907,11 @@ async fn cmd_alias(
 
     let bare = parts[0].trim_start_matches(prefix).to_ascii_lowercase();
     let target = parts[1].trim_start_matches(prefix).to_ascii_lowercase();
+    if !is_valid_command_name(&bare) {
+        return Ok(format!(
+            "❌ Invalid alias name `{bare}` (use 1–32 lowercase letters, digits, `-`, or `_`)."
+        ));
+    }
     if is_builtin_command(&bare) {
         return Ok(format!(
             "❌ Cannot alias built-in command `{prefix}{bare}`."
@@ -1003,6 +1118,11 @@ fn parse_config_value(spec: &ConfigFieldSpec, raw: &str) -> Result<Value> {
                 && let Some(num) = serde_json::Number::from_f64(f)
             {
                 Ok(Value::Number(num))
+            } else if spec.secret {
+                Err(CoreError::InvalidConfig(format!(
+                    "config key '{}' expects a number",
+                    spec.key
+                )))
             } else {
                 Err(CoreError::InvalidConfig(format!(
                     "config key '{}' expects a number, got '{raw}'",
@@ -1013,6 +1133,10 @@ fn parse_config_value(spec: &ConfigFieldSpec, raw: &str) -> Result<Value> {
         ConfigFieldType::Boolean => match raw.to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Ok(Value::Bool(true)),
             "false" | "0" | "no" | "off" => Ok(Value::Bool(false)),
+            _ if spec.secret => Err(CoreError::InvalidConfig(format!(
+                "config key '{}' expects a boolean (true/false)",
+                spec.key
+            ))),
             _ => Err(CoreError::InvalidConfig(format!(
                 "config key '{}' expects a boolean (true/false), got '{raw}'",
                 spec.key
@@ -1031,7 +1155,11 @@ fn format_config_value(val: &Value) -> String {
     }
 }
 
-fn generate_handoff_code() -> String {
-    let raw = Uuid::new_v4().simple().to_string();
-    raw[..8].to_ascii_uppercase()
+fn generate_handoff_code() -> Result<String> {
+    let bytes = random_bytes::<16>()?;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02X}");
+    }
+    Ok(out)
 }
