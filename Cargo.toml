@@ -2,19 +2,22 @@
 name = "malabar-core"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.87"
 license = "MIT"
 description = "Hexagonal, sandboxed command-plugin engine for WhatsApp groups and cross-platform messaging"
 repository = "https://github.com/snailsquid/malabar-core"
 readme = "README.md"
 
 [dependencies]
-aes-gcm = "0.11"
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+argon2 = "0.6"
 async-trait = "0.1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 croner = "5.0"
-reqwest = { version = "0.13", features = ["json"] }
-rquickjs = { version = "0.15", features = ["futures", "loader", "parallel"] }
+getrandom = "0.4"
+reqwest = "0.13"
+rquickjs = { version = "0.15", features = ["parallel"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 semver = { version = "1.0", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -26,6 +29,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.5"
 uuid = { version = "1.16", features = ["v4", "serde"] }
+zeroize = { version = "1.9", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3.19"

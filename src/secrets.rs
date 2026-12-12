@@ -2,18 +2,18 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
+use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use uuid::Uuid;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{CoreError, Result};
 
 const SECRET_ENVELOPE_KEY: &str = "__malabar_secret_v1";
 const NONCE_LEN: usize = 12;
+const KDF_DOMAIN_SALT: &[u8] = b"malabar-kdf-v1!!";
 
-/// Host-level AES-256-GCM cipher for encrypting secret room configuration values at rest.
-#[derive(Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SecretBox {
     key: [u8; 32],
 }
@@ -27,33 +27,32 @@ impl std::fmt::Debug for SecretBox {
 }
 
 impl SecretBox {
-    /// Construct from an exact 32-byte AES-256 master key.
     pub fn from_raw_key(key: [u8; 32]) -> Self {
         Self { key }
     }
 
-    /// Derive a 32-byte key from a passphrase using domain-separated SHA-256.
-    /// Useful for self-hosted deployments configured via environment variable.
     pub fn from_passphrase(passphrase: &str) -> Result<Self> {
         if passphrase.trim().is_empty() {
             return Err(CoreError::SecretError(
                 "secret master passphrase must not be empty".into(),
             ));
         }
-        let mut hasher = Sha256::new();
-        hasher.update(b"malabar-core:secret-master-key:v1:");
-        hasher.update(passphrase.as_bytes());
-        let digest = hasher.finalize();
+        let params = Params::new(19 * 1024, 2, 1, Some(32))
+            .map_err(|e| CoreError::SecretError(format!("kdf params error: {e}")))?;
+        let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
         let mut key = [0u8; 32];
-        key.copy_from_slice(&digest);
+        argon2
+            .hash_password_into(passphrase.as_bytes(), KDF_DOMAIN_SALT, &mut key)
+            .map_err(|e| CoreError::SecretError(format!("kdf derivation failed: {e}")))?;
         Ok(Self { key })
     }
 
-    /// Decode a base64-encoded 32-byte master key.
     pub fn from_base64_key(encoded: &str) -> Result<Self> {
-        let bytes = BASE64
-            .decode(encoded.trim())
-            .map_err(|e| CoreError::SecretError(format!("invalid base64 master key: {e}")))?;
+        let bytes = Zeroizing::new(
+            BASE64
+                .decode(encoded.trim())
+                .map_err(|e| CoreError::SecretError(format!("invalid base64 master key: {e}")))?,
+        );
         if bytes.len() != 32 {
             return Err(CoreError::SecretError(format!(
                 "master key must decode to 32 bytes, got {}",
@@ -65,26 +64,17 @@ impl SecretBox {
         Ok(Self { key })
     }
 
-    /// Generate a fresh random 32-byte master key (e.g. for local CLI / ephemeral tests).
     pub fn generate_random() -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(Uuid::new_v4().as_bytes());
-        hasher.update(Uuid::new_v4().as_bytes());
-        hasher.update(Uuid::new_v4().as_bytes());
-        let digest = hasher.finalize();
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&digest);
+        let key = random_bytes::<32>().expect("OS CSPRNG unavailable");
         Self { key }
     }
 
-    /// Check whether a stored JSON value is an encrypted Malabar secret envelope.
     pub fn is_encrypted_value(value: &Value) -> bool {
         value
             .as_object()
             .is_some_and(|obj| obj.len() == 1 && obj.get(SECRET_ENVELOPE_KEY).is_some())
     }
 
-    /// Encrypt a plaintext JSON value bound via AAD to `(room_id, plugin_id, config_key)`.
     pub fn encrypt_value(
         &self,
         room_id: &str,
@@ -92,10 +82,12 @@ impl SecretBox {
         config_key: &str,
         plaintext_value: &Value,
     ) -> Result<Value> {
-        let plaintext = serde_json::to_vec(plaintext_value)
-            .map_err(|e| CoreError::SecretError(format!("serialize secret: {e}")))?;
+        let plaintext = Zeroizing::new(
+            serde_json::to_vec(plaintext_value)
+                .map_err(|e| CoreError::SecretError(format!("serialize secret: {e}")))?,
+        );
         let aad = build_aad(room_id, plugin_id, config_key);
-        let nonce_bytes = random_nonce();
+        let nonce_bytes = random_bytes::<NONCE_LEN>()?;
         let cipher = Aes256Gcm::new(&self.key.into());
         let nonce = Nonce::from(nonce_bytes);
         let ciphertext = cipher
@@ -117,7 +109,6 @@ impl SecretBox {
         }))
     }
 
-    /// Decrypt an encrypted secret envelope, verifying both authentication tag and AAD binding.
     pub fn decrypt_value(
         &self,
         room_id: &str,
@@ -150,51 +141,51 @@ impl SecretBox {
         let aad = build_aad(room_id, plugin_id, config_key);
         let cipher = Aes256Gcm::new(&self.key.into());
         let nonce = Nonce::from(nonce_bytes);
-        let plaintext = cipher
-            .decrypt(
-                &nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| {
-                CoreError::SecretError(
-                    "decryption failed (wrong master key, tampered ciphertext, or scope mismatch)"
-                        .into(),
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(
+                    &nonce,
+                    Payload {
+                        msg: ciphertext,
+                        aad: &aad,
+                    },
                 )
-            })?;
+                .map_err(|_| {
+                    CoreError::SecretError(
+                        "decryption failed (wrong master key, tampered ciphertext, or scope mismatch)"
+                            .into(),
+                    )
+                })?,
+        );
 
         serde_json::from_slice(&plaintext)
             .map_err(|e| CoreError::SecretError(format!("corrupted decrypted JSON: {e}")))
     }
 }
 
-/// Mask any secret value for display in chat (`!config`).
 pub fn mask_secret(is_set: bool) -> &'static str {
     if is_set { "••••" } else { "(unset)" }
 }
 
-fn build_aad(room_id: &str, plugin_id: &str, config_key: &str) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(room_id.len() + plugin_id.len() + config_key.len() + 24);
-    aad.extend_from_slice(b"malabar:secret:v1:");
-    aad.extend_from_slice(room_id.as_bytes());
-    aad.push(0);
-    aad.extend_from_slice(plugin_id.as_bytes());
-    aad.push(0);
-    aad.extend_from_slice(config_key.as_bytes());
-    aad
+pub fn random_bytes<const N: usize>() -> Result<[u8; N]> {
+    let mut buf = [0u8; N];
+    getrandom::fill(&mut buf)
+        .map_err(|e| CoreError::SecretError(format!("OS randomness failed: {e}")))?;
+    Ok(buf)
 }
 
-fn random_nonce() -> [u8; NONCE_LEN] {
-    // Combine two random UUIDv4s through SHA-256 to obtain 96 full-entropy bits.
-    let mut hasher = Sha256::new();
-    hasher.update(Uuid::new_v4().as_bytes());
-    hasher.update(Uuid::new_v4().as_bytes());
-    let digest = hasher.finalize();
-    let mut nonce = [0u8; NONCE_LEN];
-    nonce.copy_from_slice(&digest[..NONCE_LEN]);
-    nonce
+fn build_aad(room_id: &str, plugin_id: &str, config_key: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(room_id.len() + plugin_id.len() + config_key.len() + 32);
+    aad.extend_from_slice(b"malabar:secret:v1");
+    for part in [
+        room_id.as_bytes(),
+        plugin_id.as_bytes(),
+        config_key.as_bytes(),
+    ] {
+        aad.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        aad.extend_from_slice(part);
+    }
+    aad
 }
 
 #[cfg(test)]
@@ -203,8 +194,8 @@ mod tests {
 
     #[test]
     fn encrypt_decrypt_roundtrip_and_unique_nonces() {
-        let secrets = SecretBox::from_passphrase("correct-horse-battery-staple").unwrap();
-        let plain = json!("sk-live-super-secret-12345");
+        let secrets = SecretBox::from_passphrase("unit-test-kdf-input").unwrap();
+        let plain = json!("sample-value-alpha-001");
 
         let enc1 = secrets
             .encrypt_value("room-1", "weather", "api_key", &plain)
@@ -215,7 +206,7 @@ mod tests {
 
         assert!(SecretBox::is_encrypted_value(&enc1));
         assert_ne!(enc1, enc2, "each encryption must use a fresh random nonce");
-        assert!(!enc1.to_string().contains("sk-live-super-secret"));
+        assert!(!enc1.to_string().contains("sample-value-alpha"));
 
         let dec = secrets
             .decrypt_value("room-1", "weather", "api_key", &enc1)
@@ -225,39 +216,37 @@ mod tests {
 
     #[test]
     fn rejects_tampered_ciphertext_wrong_key_and_cross_room_transplant() {
-        let key1 = SecretBox::from_passphrase("host-key-1").unwrap();
-        let key2 = SecretBox::from_passphrase("host-key-2").unwrap();
+        let key1 = SecretBox::from_raw_key([0x11; 32]);
+        let key2 = SecretBox::from_raw_key([0x22; 32]);
 
         let enc = key1
-            .encrypt_value("room-a", "plugin-x", "token", &json!("secret-abc"))
+            .encrypt_value("room-a", "plugin-x", "field", &json!("opaque-test-data"))
             .unwrap();
 
-        // Wrong master key fails.
         assert!(
-            key2.decrypt_value("room-a", "plugin-x", "token", &enc)
+            key2.decrypt_value("room-a", "plugin-x", "field", &enc)
+                .is_err()
+        );
+        assert!(
+            key1.decrypt_value("room-b", "plugin-x", "field", &enc)
+                .is_err()
+        );
+        assert!(
+            key1.decrypt_value("room-a", "plugin-y", "field", &enc)
+                .is_err()
+        );
+        assert!(
+            key1.decrypt_value("room-a\0plugin-x", "", "field", &enc)
                 .is_err()
         );
 
-        // Cross-room AAD transplant fails.
-        assert!(
-            key1.decrypt_value("room-b", "plugin-x", "token", &enc)
-                .is_err()
-        );
-
-        // Cross-plugin AAD transplant fails.
-        assert!(
-            key1.decrypt_value("room-a", "plugin-y", "token", &enc)
-                .is_err()
-        );
-
-        // Bit-flip tampering fails.
         let b64 = enc[SECRET_ENVELOPE_KEY].as_str().unwrap();
         let mut raw = BASE64.decode(b64).unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 0x01;
         let tampered = json!({ SECRET_ENVELOPE_KEY: BASE64.encode(raw) });
         assert!(
-            key1.decrypt_value("room-a", "plugin-x", "token", &tampered)
+            key1.decrypt_value("room-a", "plugin-x", "field", &tampered)
                 .is_err()
         );
     }
