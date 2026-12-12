@@ -613,14 +613,14 @@ impl MarketplaceIndex {
     }
 }
 
-pub fn validate_git_repo_url(repo_url: &str) -> Result<()> {
+pub fn validate_git_repo_url(repo_url: &str) -> Result<Url> {
     validate_git_repo_url_with_options(repo_url, false)
 }
 
 pub fn validate_git_repo_url_with_options(
     repo_url: &str,
     allow_local_file_urls: bool,
-) -> Result<()> {
+) -> Result<Url> {
     let trimmed = repo_url.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains(char::is_whitespace) {
         return Err(CoreError::Registry(format!(
@@ -636,24 +636,37 @@ pub fn validate_git_repo_url_with_options(
                     "git repo URLs with embedded credentials are not allowed".into(),
                 ));
             }
-            let host = parsed
-                .host_str()
-                .ok_or_else(|| CoreError::Registry("git repo URL missing host".into()))?;
-            if is_blocked_hostname(host) {
-                return Err(CoreError::Registry(format!(
-                    "git repo host '{host}' is blocked by SSRF policy"
-                )));
+            match parsed.host() {
+                Some(url::Host::Ipv4(v4)) => {
+                    let ip = std::net::IpAddr::V4(v4);
+                    if is_blocked_ip(ip) {
+                        return Err(CoreError::Registry(format!(
+                            "git repo IP '{ip}' is blocked by SSRF policy"
+                        )));
+                    }
+                }
+                Some(url::Host::Ipv6(v6)) => {
+                    let ip = std::net::IpAddr::V6(v6);
+                    if is_blocked_ip(ip) {
+                        return Err(CoreError::Registry(format!(
+                            "git repo IP '{ip}' is blocked by SSRF policy"
+                        )));
+                    }
+                }
+                Some(url::Host::Domain(domain)) => {
+                    if is_blocked_hostname(domain) {
+                        return Err(CoreError::Registry(format!(
+                            "git repo host '{domain}' is blocked by SSRF policy"
+                        )));
+                    }
+                }
+                None => {
+                    return Err(CoreError::Registry("git repo URL missing host".into()));
+                }
             }
-            if let Ok(ip) = host.parse::<std::net::IpAddr>()
-                && is_blocked_ip(ip)
-            {
-                return Err(CoreError::Registry(format!(
-                    "git repo IP '{ip}' is blocked by SSRF policy"
-                )));
-            }
-            Ok(())
+            Ok(parsed)
         }
-        "file" if allow_local_file_urls => Ok(()),
+        "file" if allow_local_file_urls => Ok(parsed),
         other => Err(CoreError::Registry(format!(
             "unsupported git repo URL scheme '{other}' in '{repo_url}' (only https:// is allowed)"
         ))),
@@ -833,9 +846,10 @@ impl MarketplaceRegistry {
     }
 
     async fn checkout_pinned_sha(&self, repo_url: &str, pinned_sha: &str) -> Result<PathBuf> {
-        validate_git_repo_url_with_options(repo_url, self.allow_local_file_urls)?;
-        if repo_url.trim().starts_with("https://") {
-            validate_and_resolve_url(repo_url.trim(), &["*".into()], true)
+        let parsed_url = validate_git_repo_url_with_options(repo_url, self.allow_local_file_urls)?;
+        let normalized_url = parsed_url.as_str();
+        if parsed_url.scheme() == "https" {
+            validate_and_resolve_url(normalized_url, &["*".into()], true)
                 .await
                 .map_err(|e| {
                     CoreError::Registry(format!("git repo SSRF validation failed: {e}"))
@@ -848,7 +862,7 @@ impl MarketplaceRegistry {
         }
 
         let mut hasher = Sha256::new();
-        hasher.update(repo_url.as_bytes());
+        hasher.update(normalized_url.as_bytes());
         hasher.update(b"@");
         hasher.update(pinned_sha.as_bytes());
         let cache_key = format!("{:x}", hasher.finalize());
@@ -884,7 +898,7 @@ impl MarketplaceRegistry {
             run_git(&staging_dir, &["init", "--quiet"], allow_file).await?;
             run_git(
                 &staging_dir,
-                &["remote", "add", "origin", "--", repo_url],
+                &["remote", "add", "origin", "--", normalized_url],
                 allow_file,
             )
             .await?;
@@ -968,6 +982,8 @@ async fn run_git_stdout(cwd: &Path, args: &[&str], allow_local_file_urls: bool) 
         "submodule.recurse=false",
         "-c",
         "credential.helper=",
+        "-c",
+        "http.followRedirects=false",
         "-c",
         "protocol.ext.allow=never",
     ])
@@ -1348,7 +1364,13 @@ mod tests {
         assert!(validate_git_repo_url("http://github.com/a/b.git").is_err());
         assert!(validate_git_repo_url("git@github.com:a/b.git").is_err());
         assert!(validate_git_repo_url("https://127.0.0.1/a/b.git").is_err());
+        assert!(validate_git_repo_url("HTTPS://127.0.0.1/a/b.git").is_err());
+        assert!(validate_git_repo_url("https://[::1]/a/b.git").is_err());
+        assert!(validate_git_repo_url("https://[::ffff:127.0.0.1]/a/b.git").is_err());
         assert!(validate_git_repo_url("https://localhost/a/b.git").is_err());
+        assert!(validate_git_repo_url("HTTPS://localhost/a/b.git").is_err());
+        let normalized = validate_git_repo_url("HTTPS://github.com/example/poll.git").unwrap();
+        assert_eq!(normalized.scheme(), "https");
         assert!(validate_git_repo_url("https://github.com/example/poll.git").is_ok());
         assert!(validate_git_repo_url_with_options("file:///tmp/repo", true).is_ok());
 
