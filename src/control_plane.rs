@@ -642,6 +642,20 @@ async fn cmd_config(
 
     if spec.secret {
         if event.room_kind == RoomKind::Group {
+            let room_plugin = engine
+                .persistence()
+                .get_room_plugin(&room_id, plugin_id)
+                .await?;
+            if !room_plugin.is_some_and(|s| s.enabled) {
+                let leak_warning = if !raw_value.is_empty() {
+                    "⚠️ Never post secrets in a group chat — please delete your message above!\n"
+                } else {
+                    ""
+                };
+                return Ok(format!(
+                    "{leak_warning}❌ Enable `{plugin_id}` in this room first (`{prefix}enable {plugin_id}`) before configuring secret `{key}`."
+                ));
+            }
             let code = generate_handoff_code()?;
             let handoff = DmSecretHandoff {
                 code: code.clone(),

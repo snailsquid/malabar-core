@@ -316,21 +316,29 @@ impl MalabarEngine {
 
         if let Some(reply_to) = &msg.reply_to_message_id {
             let now = Utc::now();
-            if let Some(session) = self
+            if let Some(peeked) = self
                 .persistence
-                .consume_reply_session(&room_id, reply_to, &msg.sender.user_id, now)
+                .get_reply_session(&room_id, reply_to, now)
                 .await?
+                && peeked
+                    .only_user_id
+                    .as_deref()
+                    .is_none_or(|uid| uid == msg.sender.user_id)
                 && let Some(state) = self
                     .persistence
-                    .get_room_plugin(&room_id, &session.plugin_id)
+                    .get_room_plugin(&room_id, &peeked.plugin_id)
                     .await?
                 && state.enabled
                 && state.paused_reason.is_none()
-                && let Ok(loaded) = self.registry.load(&session.plugin_id).await
+                && let Ok(loaded) = self.registry.load(&peeked.plugin_id).await
             {
                 if self
                     .ensure_version_synced(&event.room, event.room_kind, prefix, &state, &loaded)
                     .await?
+                    && let Some(session) = self
+                        .persistence
+                        .consume_reply_session(&room_id, reply_to, &msg.sender.user_id, now)
+                        .await?
                 {
                     let msg_json = message_to_json(msg);
                     let inv = PluginInvocation::Reply {
@@ -821,6 +829,10 @@ impl MalabarEngine {
                 Ok(d) => d,
                 Err(err) => {
                     self.record_scheduler_job_error(&job, &err, now).await;
+                    let _ = self
+                        .persistence
+                        .delete_job(&job.room_id, &job.plugin_id, &job.job_id)
+                        .await;
                     continue;
                 }
             };
@@ -2285,6 +2297,7 @@ mod tests {
             .list_jobs(&room_id, "quiz")
             .await
             .unwrap();
+        assert_eq!(remaining.len(), 1);
         assert!(
             remaining
                 .iter()
