@@ -141,7 +141,7 @@ async fn example_greeter_plugin_end_to_end_with_sqlite_and_dm_secret_handoff() {
             RoomKind::Group,
             "admin",
             true,
-            "!enable greeter",
+            ".enable greeter",
             None,
         ))
         .await
@@ -152,7 +152,7 @@ async fn example_greeter_plugin_end_to_end_with_sqlite_and_dm_secret_handoff() {
             RoomKind::Group,
             "bob",
             false,
-            "!greet",
+            ".greet",
             None,
         ))
         .await
@@ -165,7 +165,7 @@ async fn example_greeter_plugin_end_to_end_with_sqlite_and_dm_secret_handoff() {
             RoomKind::Group,
             "admin",
             true,
-            "!config greeter greeting Howdy",
+            ".config greeter greeting Howdy",
             None,
         ))
         .await
@@ -176,7 +176,7 @@ async fn example_greeter_plugin_end_to_end_with_sqlite_and_dm_secret_handoff() {
             RoomKind::Group,
             "admin",
             true,
-            "!config greeter excited true",
+            ".config greeter excited true",
             None,
         ))
         .await
@@ -187,7 +187,7 @@ async fn example_greeter_plugin_end_to_end_with_sqlite_and_dm_secret_handoff() {
             RoomKind::Group,
             "bob",
             false,
-            "!greet team",
+            ".greet team",
             None,
         ))
         .await
@@ -214,7 +214,7 @@ async fn example_greeter_plugin_end_to_end_with_sqlite_and_dm_secret_handoff() {
             RoomKind::Group,
             "admin",
             true,
-            "!config greeter vip_token",
+            ".config greeter vip_token",
             None,
         ))
         .await
@@ -223,7 +223,7 @@ async fn example_greeter_plugin_end_to_end_with_sqlite_and_dm_secret_handoff() {
     assert_eq!(dms.len(), 1);
     let code = dms[0]
         .1
-        .split("!secret ")
+        .split(".secret ")
         .nth(1)
         .unwrap()
         .split_whitespace()
@@ -237,7 +237,7 @@ async fn example_greeter_plugin_end_to_end_with_sqlite_and_dm_secret_handoff() {
             RoomKind::Dm,
             "admin",
             false,
-            &format!("!secret {code} top-secret-42"),
+            &format!(".secret {code} top-secret-42"),
             None,
         ))
         .await
@@ -248,7 +248,7 @@ async fn example_greeter_plugin_end_to_end_with_sqlite_and_dm_secret_handoff() {
             RoomKind::Group,
             "bob",
             false,
-            "!badge",
+            ".badge",
             None,
         ))
         .await
@@ -287,7 +287,7 @@ async fn example_quickpoll_plugin_end_to_end_with_quoted_replies_and_scheduler_r
                 RoomKind::Dm,
                 "alice",
                 false,
-                "!enable quickpoll",
+                ".enable quickpoll",
                 None,
             ))
             .await
@@ -306,7 +306,7 @@ async fn example_quickpoll_plugin_end_to_end_with_quoted_replies_and_scheduler_r
                 RoomKind::Group,
                 "alice",
                 true,
-                "!enable quickpoll",
+                ".enable quickpoll",
                 None,
             ))
             .await
@@ -317,7 +317,7 @@ async fn example_quickpoll_plugin_end_to_end_with_quoted_replies_and_scheduler_r
                 RoomKind::Group,
                 "alice",
                 true,
-                "!poll 5 Lunch today? | Ramen | Tacos | Sushi",
+                ".poll 5 Lunch today? | Ramen | Tacos | Sushi",
                 None,
             ))
             .await

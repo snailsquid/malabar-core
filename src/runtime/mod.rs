@@ -1201,7 +1201,7 @@ mod tests {
             plugin_id: plugin_id.into(),
             room_id: room_id.into(),
             room_kind: RoomKind::Group,
-            prefix: "!".into(),
+            prefix: ".".into(),
             sender: Some(SenderMeta {
                 id: "u1".into(),
                 name: "Alice".into(),

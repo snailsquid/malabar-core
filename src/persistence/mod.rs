@@ -24,13 +24,19 @@ mod tests {
             .timestamp_millis_opt(Utc::now().timestamp_millis())
             .unwrap();
 
-        assert_eq!(store.get_room_settings("room-a").await.unwrap().prefix, "!");
+        assert_eq!(store.get_room_settings("room-a").await.unwrap().prefix, ".");
         store.set_room_prefix("room-a", "/").await.unwrap();
         store.set_room_kind("room-a", RoomKind::Dm).await.unwrap();
         let settings = store.get_room_settings("room-a").await.unwrap();
         assert_eq!(settings.prefix, "/");
         assert_eq!(settings.room_kind, Some(RoomKind::Dm));
-        assert_eq!(store.get_room_settings("room-b").await.unwrap().prefix, "!");
+        store
+            .set_room_kind("room-b", RoomKind::Group)
+            .await
+            .unwrap();
+        let room_b = store.get_room_settings("room-b").await.unwrap();
+        assert_eq!(room_b.prefix, ".");
+        assert_eq!(room_b.room_kind, Some(RoomKind::Group));
 
         let p1 = RoomPluginState {
             room_id: "room-a".into(),
