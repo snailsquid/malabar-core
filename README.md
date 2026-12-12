@@ -46,6 +46,7 @@ Useful flags:
 cargo run --bin malabar-cli -- --memory                    # Ephemeral in-memory storage
 cargo run --bin malabar-cli -- --db ./my-rooms.db          # Custom SQLite WAL file (default: .malabar-cli.db)
 cargo run --bin malabar-cli -- --plugins examples/plugins  # Local plugins folder
+cargo run --bin malabar-cli -- --marketplace https://raw.githubusercontent.com/snailsquid/malabar-registry/main/index.json  # Remote marketplace index (add --plugins to layer local overrides, --cache-dir to set Git cache)
 ```
 
 ### Sample Walkthrough
