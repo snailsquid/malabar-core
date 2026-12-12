@@ -98,6 +98,7 @@ Simulator meta-commands start with `:` (`:help`, `:room group <name>`, `:room dm
 | `!secret <CODE> <value>` | DM only | Complete a one-time DM secret handoff |
 | `!alias [cmd plugin:cmd \| remove cmd]` | `room_admin` | Resolve bare-command collisions per room |
 | `!prefix [new]` | `room_admin` | View or update the room's command prefix (default `!`) |
+| `!timezone [IANA_TZ]` | Anyone / `room_admin` | View the room's IANA timezone (anyone) or update it (room admins; e.g. `Asia/Jakarta`, `America/New_York`, `UTC`) and recompute active room cron schedules |
 | `!host <status\|reload\|install\|upgrade\|audit>` | `host_admin` | Host registry reload, pinned-SHA custom Git install, upgrades, and audit log |
 
 ---
@@ -154,11 +155,25 @@ export default {
 
 APIs are exposed **only** when declared in `plugin.json` (and enforced on the Rust host boundary):
 
-- **Always available:** `ctx.pluginId`, `ctx.roomId`, `ctx.roomKind`, `ctx.prefix`, `ctx.sender`, `ctx.message`, `ctx.config.get(key)`, `ctx.config.all()`, `ctx.log(msg)`.
+- **Always available:** `ctx.pluginId`, `ctx.roomId`, `ctx.roomKind`, `ctx.prefix`, `ctx.timezone` (room IANA timezone, default `"UTC"`), `ctx.utcOffsetMinutes` (current integer UTC offset in minutes at invocation time, e.g. `420` for `Asia/Jakarta`, `-240` for `America/New_York` in EDT), `ctx.time` (host-backed IANA/DST helpers, see below), `ctx.sender`, `ctx.message`, `ctx.config.get(key)`, `ctx.config.all()`, `ctx.log(msg)`.
 - **`requires.store = true`:** `ctx.store.get(key)`, `ctx.store.set(key, val, ttlSeconds?)`, `ctx.store.delete(key)`, `ctx.store.listKeys(prefix?)`.
-- **`requires.scheduler = true`:** `ctx.schedule.after(secs, name, payload?, opts?)`, `ctx.schedule.at(iso, name, payload?, opts?)`, `ctx.schedule.cron(expr, name, payload?)`, `ctx.schedule.cancel(jobId)`, `ctx.schedule.list()`.
+- **`requires.scheduler = true`:** `ctx.schedule.after(secs, name, payload?, opts?)`, `ctx.schedule.at(iso, name, payload?, opts?)` (unambiguous RFC3339 UTC/offset timestamp), `ctx.schedule.cron(expr, name, payload?)` (5-field cron evaluated in the room's configured timezone and automatically recomputed when `<prefix>timezone` changes), `ctx.schedule.cancel(jobId)`, `ctx.schedule.list()`.
 - **`requires.http = [...]`:** `ctx.http.fetch(url, opts?)`, `ctx.http.get(url, headers?)`, `ctx.http.post(url, body, headers?)`.
 - **`requires.platform`:** `ctx.reply(text, opts?)` (`send_text`, plus `reply` for `opts.replyTo`, `mentions` for `opts.mentions`, `media_send` for `opts.media`), `ctx.replyAndBind(text, { sessionId, onlyUserId?, singleUse?, ttlSeconds?, mentions? })` (`send_text` + `reply`, plus `mentions` if used), `ctx.react(msgId, emoji)` (`reactions`), `ctx.deleteMessage(msgId)` (`delete_message`), `ctx.sendPoll(q, opts, multi?)` (`polls`), `ctx.sendDm(userId, text)` (`dm_initiate`).
+
+#### Room-Local Time Helpers (`ctx.time`)
+
+Plugins run in QuickJS without a bundled JS timezone database, so `ctx.time` exposes two host-backed helpers powered by `chrono-tz`:
+
+- **`ctx.time.toLocal(isoTimestamp?, timezone?)`** — Converts an RFC3339 instant (defaulting to current UTC time when omitted) into room-local wall-clock parts in `timezone` (defaulting to `ctx.timezone`):
+  ```js
+  // { year, month, day, hour, minute, second, weekday (0=Sun..6=Sat), offsetMinutes, timezone, iso }
+  const now = ctx.time.toLocal();
+  const local = ctx.time.toLocal("2026-07-15T12:30:00Z", "America/New_York");
+  ```
+- **`ctx.time.toUtc(localDateTime, timezone?)`** — Resolves a local wall-clock datetime (`"YYYY-MM-DDTHH:MM"` or `"YYYY-MM-DDTHH:MM:SS"`) in `timezone` (defaulting to `ctx.timezone`) into an RFC3339 UTC string ending in `Z` (ready for `ctx.schedule.at(...)`):
+  - **DST fall-back (ambiguous time):** resolves deterministically to the **earliest** occurrence (e.g. `2026-11-01T01:30` in `America/New_York` → `"2026-11-01T05:30:00Z"`).
+  - **DST spring-forward (nonexistent gap time):** throws a descriptive JS `Error` (e.g. `2026-03-08T02:30` in `America/New_York`), allowing plugins to prompt the user cleanly instead of silently shifting the time.
 
 ---
 
