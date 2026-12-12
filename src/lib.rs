@@ -1,12 +1,16 @@
+pub mod control_plane;
+pub mod engine;
 pub mod error;
 pub mod http_guard;
 pub mod persistence;
 pub mod ports;
 pub mod registry;
 pub mod runtime;
+pub mod scheduler;
 pub mod secrets;
 pub mod types;
 
+pub use engine::{EngineConfig, MalabarEngine};
 pub use error::{CoreError, Result};
 pub use http_guard::{
     HttpGuard, HttpRequest, HttpResponse, check_domain_allowlist, is_blocked_hostname,
@@ -24,6 +28,9 @@ pub use registry::{
 pub use runtime::{
     BindSessionOptions, InvocationContext, PluginHostBridge, PluginInvocation, PluginRuntime,
     ReplyOptions, SenderMeta,
+};
+pub use scheduler::{
+    DEFAULT_ONE_SHOT_GRACE_SECS, RecoveryDisposition, classify_missed_job, parse_cron_next,
 };
 pub use secrets::{SecretBox, mask_secret};
 pub use types::*;
