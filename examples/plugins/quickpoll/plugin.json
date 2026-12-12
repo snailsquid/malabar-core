@@ -1,0 +1,37 @@
+{
+  "id": "quickpoll",
+  "name": "Quick Poll",
+  "version": "1.0.0",
+  "description": "Timed group polls with quoted-reply voting and persisted auto-close timers.",
+  "entry": "index.js",
+  "room_scope": "group_only",
+  "commands": [
+    {
+      "name": "poll",
+      "description": "Start a timed poll (vote by quoting the poll message)",
+      "usage": "[seconds] <question> | <option 1> | <option 2> [| ...]"
+    },
+    {
+      "name": "polls",
+      "description": "Show the active poll and live vote counts"
+    },
+    {
+      "name": "closepoll",
+      "description": "Close the active poll immediately and post final results",
+      "admin_only": true
+    }
+  ],
+  "config": [
+    {
+      "key": "default_duration_secs",
+      "type": "number",
+      "description": "Default poll duration in seconds when not specified",
+      "default": 60
+    }
+  ],
+  "requires": {
+    "platform": ["send_text", "reply"],
+    "store": true,
+    "scheduler": true
+  }
+}

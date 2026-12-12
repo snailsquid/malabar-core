@@ -1,0 +1,43 @@
+{
+  "id": "greeter",
+  "name": "Room Greeter",
+  "version": "1.0.0",
+  "description": "Configurable room greeter with welcome hook and optional secret VIP token.",
+  "entry": "index.js",
+  "room_scope": "any",
+  "commands": [
+    {
+      "name": "greet",
+      "description": "Greet a member using this room's configured style",
+      "usage": "[name]"
+    },
+    {
+      "name": "badge",
+      "description": "Check whether this room's secret VIP token is configured"
+    }
+  ],
+  "config": [
+    {
+      "key": "greeting",
+      "type": "string",
+      "description": "Greeting word or phrase",
+      "default": "Hello"
+    },
+    {
+      "key": "excited",
+      "type": "boolean",
+      "description": "Add celebratory punctuation",
+      "default": false
+    },
+    {
+      "key": "vip_token",
+      "type": "string",
+      "description": "Optional room secret token (configured safely via DM handoff)",
+      "secret": true
+    }
+  ],
+  "requires": {
+    "platform": ["send_text"],
+    "hooks": ["on_member_join"]
+  }
+}
