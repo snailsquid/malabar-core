@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::engine::MalabarEngine;
 use crate::registry::is_valid_pinned_sha;
+use crate::scheduler::{format_utc_offset, resolve_timezone, utc_offset_minutes_at};
 use crate::secrets::{SecretBox, mask_secret, random_bytes};
 use crate::types::{
     AuditEntry, ConfigFieldSpec, ConfigFieldType, DmSecretHandoff, IncomingMessage, PlatformAction,
@@ -14,7 +15,8 @@ use crate::types::{
 use crate::{CoreError, Result};
 
 const BUILTIN_COMMANDS: &[&str] = &[
-    "help", "market", "enable", "disable", "purge", "config", "alias", "prefix", "host", "secret",
+    "help", "market", "enable", "disable", "purge", "config", "alias", "prefix", "timezone",
+    "host", "secret",
 ];
 
 pub fn is_builtin_command(cmd: &str) -> bool {
@@ -39,6 +41,7 @@ pub(crate) async fn handle_control_command(
         "config" => cmd_config(engine, event, msg, role, prefix, args).await?,
         "alias" => cmd_alias(engine, event, role, prefix, args).await?,
         "prefix" => cmd_prefix(engine, event, role, prefix, args).await?,
+        "timezone" => cmd_timezone(engine, event, role, prefix, args).await?,
         "host" => cmd_host(engine, event, msg, role, prefix, args).await?,
         "secret" => cmd_secret(engine, event, msg, prefix, args).await?,
         _ => return Ok(()),
@@ -206,7 +209,7 @@ async fn cmd_help(
     }
 
     lines.push(format!(
-        "Core: `{prefix}help [plugin]` · `{prefix}market [q]` · `{prefix}enable <id>` · `{prefix}disable <id>` · `{prefix}config <id>` · `{prefix}alias` · `{prefix}prefix` · `{prefix}purge <id>`"
+        "Core: `{prefix}help [plugin]` · `{prefix}market [q]` · `{prefix}enable <id>` · `{prefix}disable <id>` · `{prefix}config <id>` · `{prefix}alias` · `{prefix}prefix` · `{prefix}timezone` · `{prefix}purge <id>`"
     ));
     Ok(lines.join("\n"))
 }
@@ -370,11 +373,13 @@ async fn cmd_enable(
     };
 
     if preserved_version != loaded.manifest.version {
+        let settings = engine.persistence().get_room_settings(&room_id).await?;
         let migrated = engine
             .ensure_version_synced(
                 &event.room,
                 event.room_kind,
                 prefix,
+                &settings.timezone,
                 &candidate_state,
                 &loaded,
             )
@@ -990,6 +995,72 @@ async fn cmd_prefix(
         .await?;
     Ok(format!(
         "✅ Room command prefix updated to `{new_prefix}` (try `{new_prefix}help`)."
+    ))
+}
+
+async fn cmd_timezone(
+    engine: &MalabarEngine,
+    event: &RoomEvent,
+    role: Role,
+    prefix: &str,
+    args: &str,
+) -> Result<String> {
+    let room_id = event.room.canonical_id();
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    if parts.is_empty() {
+        let settings = engine.persistence().get_room_settings(&room_id).await?;
+        let tz = resolve_timezone(&settings.timezone);
+        let offset = format_utc_offset(utc_offset_minutes_at(tz, Utc::now()));
+        return Ok(format!(
+            "Current room timezone is `{}` ({offset}). Change it with `{prefix}timezone <IANA_TZ>` (e.g. `{prefix}timezone Asia/Jakarta`).",
+            tz.name()
+        ));
+    }
+    if role < Role::RoomAdmin {
+        return Ok("🔒 Only Room Admins can change the room timezone.".into());
+    }
+    if parts.len() > 1 {
+        return Ok(format!(
+            "Usage: `{prefix}timezone [IANA_TZ]` (e.g. `{prefix}timezone Asia/Jakarta`, `{prefix}timezone America/New_York`, `{prefix}timezone UTC`)."
+        ));
+    }
+
+    let raw_tz = parts[0];
+    let Ok(tz) = raw_tz.parse::<chrono_tz::Tz>() else {
+        return Ok(format!(
+            "❌ Invalid IANA timezone `{raw_tz}`. Use a valid IANA name such as `UTC`, `Asia/Jakarta`, or `America/New_York`."
+        ));
+    };
+
+    let canonical = tz.name();
+    engine
+        .persistence()
+        .set_room_timezone(&room_id, canonical)
+        .await?;
+    let now = Utc::now();
+    let recomputed = engine.recompute_room_cron_jobs(&room_id, tz, now).await?;
+    engine
+        .persistence()
+        .append_audit(&AuditEntry {
+            room_id,
+            plugin_id: None,
+            level: "info".into(),
+            event: "room_timezone_updated".into(),
+            detail: format!(
+                "timezone set to '{canonical}' (recomputed {recomputed} active cron job(s))"
+            ),
+            created_at: now,
+        })
+        .await?;
+
+    let offset = format_utc_offset(utc_offset_minutes_at(tz, now));
+    let job_note = match recomputed {
+        0 => String::new(),
+        1 => " Recomputed 1 active cron schedule.".into(),
+        n => format!(" Recomputed {n} active cron schedules."),
+    };
+    Ok(format!(
+        "✅ Room timezone updated to `{canonical}` ({offset}).{job_note}"
     ))
 }
 

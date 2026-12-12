@@ -4,6 +4,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use chrono::{
+    DateTime, Datelike, LocalResult, NaiveDateTime, Offset, SecondsFormat, TimeZone, Timelike, Utc,
+};
+use chrono_tz::Tz;
 use rquickjs::{Context, Ctx, Function, Module, Object, Promise, Runtime, Value, WriteOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
@@ -110,6 +114,8 @@ pub struct InvocationContext {
     pub room_id: String,
     pub room_kind: RoomKind,
     pub prefix: String,
+    pub timezone: String,
+    pub utc_offset_minutes: i32,
     pub sender: Option<SenderMeta>,
     pub message: Option<JsonValue>,
     pub config: HashMap<String, JsonValue>,
@@ -317,6 +323,7 @@ fn execute_in_fresh_sandbox(
         .map_err(|e| CoreError::PluginRuntime(format!("init quickjs context: {e}")))?;
 
     let manifest_for_host = manifest.clone();
+    let default_timezone_for_host = inv_ctx.timezone.clone();
     let cpu_deadline_for_host = Arc::clone(&cpu_deadline);
     let timed_out_for_host = Arc::clone(&timed_out);
     let http_calls_for_host = Arc::clone(&http_calls);
@@ -368,7 +375,13 @@ fn execute_in_fresh_sandbox(
                 let res = tokio_handle.block_on(async {
                     tokio::time::timeout(
                         remaining,
-                        dispatch_host_op(&manifest_for_host, bridge.as_ref(), &op, payload),
+                        dispatch_host_op(
+                            &manifest_for_host,
+                            &default_timezone_for_host,
+                            bridge.as_ref(),
+                            &op,
+                            payload,
+                        ),
                     )
                     .await
                 });
@@ -659,6 +672,7 @@ fn ensure_platform_cap(manifest: &PluginManifest, cap: PlatformCapability) -> Re
 
 async fn dispatch_host_op(
     manifest: &PluginManifest,
+    default_timezone: &str,
     bridge: &dyn PluginHostBridge,
     op: &str,
     payload: JsonValue,
@@ -867,6 +881,8 @@ async fn dispatch_host_op(
             let resp = bridge.http_fetch(req).await?;
             Ok(serde_json::to_value(resp).unwrap_or(JsonValue::Null))
         }
+        "time.toLocal" => handle_time_to_local(&payload, default_timezone),
+        "time.toUtc" => handle_time_to_utc(&payload, default_timezone),
         "log" => {
             if let Some(msg) = payload["message"].as_str() {
                 tracing::debug!(plugin_id = %manifest.id, "plugin log: {msg}");
@@ -897,6 +913,151 @@ fn ensure_scheduler(manifest: &PluginManifest) -> Result<()> {
     Ok(())
 }
 
+fn parse_requested_tz(tz_opt: Option<&str>, default_timezone: &str) -> Result<Tz> {
+    match tz_opt {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::PluginRuntime(
+                    "invalid timezone '': expected an IANA timezone name (e.g. 'Asia/Jakarta', 'UTC')"
+                        .into(),
+                ));
+            }
+            trimmed
+                .parse::<Tz>()
+                .map_err(|_| CoreError::PluginRuntime(format!("invalid IANA timezone '{trimmed}'")))
+        }
+        None => Ok(crate::scheduler::resolve_timezone(default_timezone)),
+    }
+}
+
+fn parse_wall_clock_datetime(raw: &str) -> Result<NaiveDateTime> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    let format_ok = match bytes.len() {
+        16 => {
+            bytes[4] == b'-'
+                && bytes[7] == b'-'
+                && bytes[10] == b'T'
+                && bytes[13] == b':'
+                && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15]
+                    .into_iter()
+                    .all(|i| bytes[i].is_ascii_digit())
+        }
+        19 => {
+            bytes[4] == b'-'
+                && bytes[7] == b'-'
+                && bytes[10] == b'T'
+                && bytes[13] == b':'
+                && bytes[16] == b':'
+                && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+                    .into_iter()
+                    .all(|i| bytes[i].is_ascii_digit())
+        }
+        _ => false,
+    };
+    if !format_ok {
+        return Err(CoreError::PluginRuntime(format!(
+            "invalid local datetime '{raw}': expected YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS"
+        )));
+    }
+    let fmt = if bytes.len() == 16 {
+        "%Y-%m-%dT%H:%M"
+    } else {
+        "%Y-%m-%dT%H:%M:%S"
+    };
+    NaiveDateTime::parse_from_str(s, fmt).map_err(|e| {
+        CoreError::PluginRuntime(format!(
+            "invalid local datetime '{raw}': expected YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS ({e})"
+        ))
+    })
+}
+
+fn handle_time_to_local(payload: &JsonValue, default_timezone: &str) -> Result<JsonValue> {
+    let iso_opt = match payload.get("isoTimestamp") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err(CoreError::PluginRuntime(
+                "time.toLocal `isoTimestamp` must be an RFC3339 string".into(),
+            ));
+        }
+    };
+    let tz_opt = match payload.get("timezone") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err(CoreError::PluginRuntime(
+                "time.toLocal `timezone` must be an IANA timezone string".into(),
+            ));
+        }
+    };
+
+    let utc_dt = match iso_opt {
+        Some(raw) => DateTime::parse_from_rfc3339(raw.trim())
+            .map_err(|e| {
+                CoreError::PluginRuntime(format!("invalid RFC3339 timestamp '{raw}': {e}"))
+            })?
+            .with_timezone(&Utc),
+        None => Utc::now(),
+    };
+    let tz = parse_requested_tz(tz_opt, default_timezone)?;
+    let local = utc_dt.with_timezone(&tz);
+    let offset_minutes = local.offset().fix().local_minus_utc() / 60;
+
+    Ok(json!({
+        "year": local.year(),
+        "month": local.month(),
+        "day": local.day(),
+        "hour": local.hour(),
+        "minute": local.minute(),
+        "second": local.second(),
+        "weekday": local.weekday().num_days_from_sunday(),
+        "offsetMinutes": offset_minutes,
+        "timezone": tz.name(),
+        "iso": local.to_rfc3339(),
+    }))
+}
+
+fn handle_time_to_utc(payload: &JsonValue, default_timezone: &str) -> Result<JsonValue> {
+    let raw = payload
+        .get("localDateTime")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| {
+            CoreError::PluginRuntime(
+                "time.toUtc requires `localDateTime` string (YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS)"
+                    .into(),
+            )
+        })?;
+    let tz_opt = match payload.get("timezone") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err(CoreError::PluginRuntime(
+                "time.toUtc `timezone` must be an IANA timezone string".into(),
+            ));
+        }
+    };
+
+    let naive = parse_wall_clock_datetime(raw)?;
+    let tz = parse_requested_tz(tz_opt, default_timezone)?;
+    let resolved = match tz.from_local_datetime(&naive) {
+        LocalResult::Single(dt) => dt,
+        LocalResult::Ambiguous(earliest, _latest) => earliest,
+        LocalResult::None => {
+            return Err(CoreError::PluginRuntime(format!(
+                "local datetime '{raw}' does not exist in timezone '{}' (DST spring-forward gap)",
+                tz.name()
+            )));
+        }
+    };
+    Ok(json!(
+        resolved
+            .with_timezone(&Utc)
+            .to_rfc3339_opts(SecondsFormat::Secs, true)
+    ))
+}
+
 const CTX_BUILDER_JS: &str = r#"(function(hostCall, metaJson, capsJson) {
   const meta = JSON.parse(metaJson);
   const caps = JSON.parse(capsJson);
@@ -917,6 +1078,8 @@ const CTX_BUILDER_JS: &str = r#"(function(hostCall, metaJson, capsJson) {
     roomId: meta.room_id,
     roomKind: meta.room_kind,
     prefix: meta.prefix,
+    timezone: meta.timezone,
+    utcOffsetMinutes: meta.utc_offset_minutes,
     sender: meta.sender ? Object.freeze(Object.assign({}, meta.sender)) : null,
     message: meta.message ? Object.freeze(Object.assign({}, meta.message)) : null,
     config: Object.freeze({
@@ -925,6 +1088,20 @@ const CTX_BUILDER_JS: &str = r#"(function(hostCall, metaJson, capsJson) {
       },
       all() {
         return Object.assign({}, configMap);
+      },
+    }),
+    time: Object.freeze({
+      toLocal(isoTimestamp, timezone) {
+        return Object.freeze(invoke("time.toLocal", {
+          isoTimestamp: isoTimestamp == null ? null : String(isoTimestamp),
+          timezone: timezone == null ? null : String(timezone),
+        }));
+      },
+      toUtc(localDateTime, timezone) {
+        return invoke("time.toUtc", {
+          localDateTime: localDateTime == null ? null : String(localDateTime),
+          timezone: timezone == null ? null : String(timezone),
+        });
       },
     }),
     log(message) {
@@ -1202,6 +1379,8 @@ mod tests {
             room_id: room_id.into(),
             room_kind: RoomKind::Group,
             prefix: "!".into(),
+            timezone: crate::types::DEFAULT_ROOM_TIMEZONE.into(),
+            utc_offset_minutes: 0,
             sender: Some(SenderMeta {
                 id: "u1".into(),
                 name: "Alice".into(),
@@ -1610,5 +1789,144 @@ mod tests {
         assert_eq!(out_full["status"], json!(200));
         assert_eq!(out_full["bodyJson"]["ok"], json!(true));
         assert_eq!(bridge.replies.lock().unwrap().as_slice(), &["done 7"]);
+    }
+
+    #[tokio::test]
+    async fn ctx_exposes_timezone_offset_and_dst_aware_time_helpers() {
+        let rt = PluginRuntime::new();
+        let plugin = make_plugin(
+            "tztest",
+            PluginRequires::default(),
+            r#"export default {
+                commands: {
+                    run(ctx) {
+                        const nowLocal = ctx.time.toLocal();
+                        const jkt = ctx.time.toLocal("2026-07-15T12:30:45Z");
+                        const nySummer = ctx.time.toLocal("2026-07-15T12:30:00Z", "America/New_York");
+                        const nyWinter = ctx.time.toLocal("2026-01-15T12:30:00Z", "America/New_York");
+                        const jktUtcShort = ctx.time.toUtc("2026-07-15T19:30");
+                        const jktUtcSecs = ctx.time.toUtc("2026-07-15T19:30:45");
+                        const nyEdtUtc = ctx.time.toUtc("2026-07-15T08:30", "America/New_York");
+                        const nyEstUtc = ctx.time.toUtc("2026-01-15T07:30", "America/New_York");
+                        // DST fall-back ambiguous 2026-11-01 01:30 in America/New_York -> earliest occurrence (EDT, UTC-4 -> 05:30Z)
+                        const nyFallBack = ctx.time.toUtc("2026-11-01T01:30", "America/New_York");
+
+                        // DST spring-forward nonexistent 2026-03-08 02:30 in America/New_York -> explicit error
+                        let gapError = null;
+                        try {
+                            ctx.time.toUtc("2026-03-08T02:30", "America/New_York");
+                        } catch (e) {
+                            gapError = e.message;
+                        }
+
+                        // Invalid timezone -> explicit error
+                        let badTzError = null;
+                        try {
+                            ctx.time.toLocal("2026-07-15T12:00:00Z", "Mars/Olympus");
+                        } catch (e) {
+                            badTzError = e.message;
+                        }
+
+                        // Invalid wall-clock format (trailing Z) -> explicit error
+                        let badFormatError = null;
+                        try {
+                            ctx.time.toUtc("2026-07-15T19:30:00Z");
+                        } catch (e) {
+                            badFormatError = e.message;
+                        }
+
+                        return {
+                            timezone: ctx.timezone,
+                            utcOffsetMinutes: ctx.utcOffsetMinutes,
+                            nowTimezone: nowLocal.timezone,
+                            nowOffset: nowLocal.offsetMinutes,
+                            jkt,
+                            nySummer,
+                            nyWinter,
+                            jktUtcShort,
+                            jktUtcSecs,
+                            nyEdtUtc,
+                            nyEstUtc,
+                            nyFallBack,
+                            gapError,
+                            badTzError,
+                            badFormatError,
+                        };
+                    }
+                }
+            };"#,
+        );
+
+        let mut inv_ctx = make_ctx("tztest", "r1");
+        inv_ctx.timezone = "Asia/Jakarta".into();
+        inv_ctx.utc_offset_minutes = 420;
+
+        let bridge = Arc::new(MockBridge::default());
+        let out = rt
+            .execute(
+                &plugin,
+                PluginInvocation::Command {
+                    name: "run".into(),
+                    args: String::new(),
+                    argv: vec![],
+                },
+                inv_ctx,
+                SandboxLimits::default(),
+                bridge,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(out["timezone"], json!("Asia/Jakarta"));
+        assert_eq!(out["utcOffsetMinutes"], json!(420));
+        assert_eq!(out["nowTimezone"], json!("Asia/Jakarta"));
+        assert_eq!(out["nowOffset"], json!(420));
+
+        assert_eq!(
+            out["jkt"],
+            json!({
+                "year": 2026,
+                "month": 7,
+                "day": 15,
+                "hour": 19,
+                "minute": 30,
+                "second": 45,
+                "weekday": 3,
+                "offsetMinutes": 420,
+                "timezone": "Asia/Jakarta",
+                "iso": "2026-07-15T19:30:45+07:00"
+            })
+        );
+        assert_eq!(out["nySummer"]["hour"], json!(8));
+        assert_eq!(out["nySummer"]["offsetMinutes"], json!(-240));
+        assert_eq!(out["nySummer"]["iso"], json!("2026-07-15T08:30:00-04:00"));
+        assert_eq!(out["nyWinter"]["hour"], json!(7));
+        assert_eq!(out["nyWinter"]["offsetMinutes"], json!(-300));
+        assert_eq!(out["nyWinter"]["iso"], json!("2026-01-15T07:30:00-05:00"));
+
+        assert_eq!(out["jktUtcShort"], json!("2026-07-15T12:30:00Z"));
+        assert_eq!(out["jktUtcSecs"], json!("2026-07-15T12:30:45Z"));
+        assert_eq!(out["nyEdtUtc"], json!("2026-07-15T12:30:00Z"));
+        assert_eq!(out["nyEstUtc"], json!("2026-01-15T12:30:00Z"));
+        assert_eq!(out["nyFallBack"], json!("2026-11-01T05:30:00Z"));
+
+        assert!(
+            out["gapError"]
+                .as_str()
+                .unwrap()
+                .contains("DST spring-forward gap")
+        );
+        assert!(
+            out["badTzError"]
+                .as_str()
+                .unwrap()
+                .contains("invalid IANA timezone")
+        );
+        assert!(
+            out["badFormatError"]
+                .as_str()
+                .unwrap()
+                .contains("invalid local datetime")
+        );
     }
 }
