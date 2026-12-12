@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,9 @@ use crate::types::{
 };
 use crate::{CoreError, Result};
 
-/// Request/response options for `ctx.reply(text, opts)`.
+const MAX_BYTECODE_CACHE_ENTRIES: usize = 256;
+const QUICKJS_STACK_LIMIT_BYTES: usize = 512 * 1024;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReplyOptions {
     #[serde(default, rename = "replyTo")]
@@ -26,7 +28,6 @@ pub struct ReplyOptions {
     pub media: Option<OutboundMedia>,
 }
 
-/// Options for `ctx.replyAndBind(text, sessionOpts)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BindSessionOptions {
     #[serde(rename = "sessionId")]
@@ -45,7 +46,6 @@ fn default_session_ttl() -> u64 {
     3600
 }
 
-/// Host-side callbacks invoked by a sandboxed JS plugin during a single execution.
 #[async_trait]
 pub trait PluginHostBridge: Send + Sync {
     async fn reply(&self, text: String, opts: ReplyOptions) -> Result<Option<String>>;
@@ -104,7 +104,6 @@ pub trait PluginHostBridge: Send + Sync {
     async fn http_fetch(&self, req: HttpRequest) -> Result<HttpResponse>;
 }
 
-/// Read-only invocation metadata passed into JS `ctx`.
 #[derive(Debug, Clone, Serialize)]
 pub struct InvocationContext {
     pub plugin_id: String,
@@ -124,7 +123,6 @@ pub struct SenderMeta {
     pub is_admin: bool,
 }
 
-/// Which handler on the plugin's default export to invoke.
 #[derive(Debug, Clone)]
 pub enum PluginInvocation {
     Command {
@@ -150,10 +148,8 @@ pub enum PluginInvocation {
     },
 }
 
-type BytecodeKey = (String, [u8; 32]);
-type BytecodeCache = HashMap<BytecodeKey, Arc<Vec<u8>>>;
+type BytecodeCache = HashMap<String, ([u8; 32], Arc<Vec<u8>>)>;
 
-/// QuickJS runtime manager with compiled bytecode caching and per-invocation fresh contexts.
 pub struct PluginRuntime {
     bytecode_cache: RwLock<BytecodeCache>,
 }
@@ -171,36 +167,49 @@ impl PluginRuntime {
         }
     }
 
-    /// Clear cached compiled bytecode (e.g. after `!host reload`).
     pub fn clear_cache(&self) {
         if let Ok(mut guard) = self.bytecode_cache.write() {
             guard.clear();
         }
     }
 
-    /// Compile JS plugin source into QuickJS module bytecode once and cache by `(plugin_id, sha256)`.
-    pub fn get_or_compile(&self, plugin: &LoadedPlugin) -> Result<Arc<Vec<u8>>> {
+    pub async fn get_or_compile(
+        &self,
+        plugin: &LoadedPlugin,
+        limits: SandboxLimits,
+    ) -> Result<Arc<Vec<u8>>> {
         let mut hasher = Sha256::new();
         hasher.update(plugin.source_js.as_bytes());
         let hash: [u8; 32] = hasher.finalize().into();
-        let cache_key = (plugin.manifest.id.clone(), hash);
 
         if let Ok(guard) = self.bytecode_cache.read()
-            && let Some(cached) = guard.get(&cache_key)
+            && let Some((cached_hash, cached_bytes)) = guard.get(&plugin.manifest.id)
+            && *cached_hash == hash
         {
-            return Ok(Arc::clone(cached));
+            return Ok(Arc::clone(cached_bytes));
         }
 
-        let bytecode = compile_module_bytecode(&plugin.manifest.id, &plugin.source_js)?;
+        let plugin_id = plugin.manifest.id.clone();
+        let source_js = plugin.source_js.clone();
+        let bytecode = tokio::task::spawn_blocking(move || {
+            compile_module_bytecode(&plugin_id, &source_js, limits)
+        })
+        .await
+        .map_err(|e| CoreError::PluginRuntime(format!("compiler worker panicked: {e}")))??;
+
         let arc_bytes = Arc::new(bytecode);
         if let Ok(mut guard) = self.bytecode_cache.write() {
-            guard.insert(cache_key, Arc::clone(&arc_bytes));
+            if guard.len() >= MAX_BYTECODE_CACHE_ENTRIES
+                && !guard.contains_key(&plugin.manifest.id)
+                && let Some(evict_key) = guard.keys().next().cloned()
+            {
+                guard.remove(&evict_key);
+            }
+            guard.insert(plugin.manifest.id.clone(), (hash, Arc::clone(&arc_bytes)));
         }
         Ok(arc_bytes)
     }
 
-    /// Execute a plugin invocation inside a brand-new QuickJS Runtime & Context loaded from
-    /// cached bytecode, enforcing RAM, CPU timeout, and capability isolation.
     pub async fn execute(
         &self,
         plugin: &LoadedPlugin,
@@ -209,7 +218,7 @@ impl PluginRuntime {
         limits: SandboxLimits,
         bridge: Arc<dyn PluginHostBridge>,
     ) -> Result<JsonValue> {
-        let bytecode = self.get_or_compile(plugin)?;
+        let bytecode = self.get_or_compile(plugin, limits).await?;
         let manifest = plugin.manifest.clone();
         let tokio_handle = tokio::runtime::Handle::current();
 
@@ -229,19 +238,40 @@ impl PluginRuntime {
     }
 }
 
-fn compile_module_bytecode(plugin_id: &str, source_js: &str) -> Result<Vec<u8>> {
+fn compile_module_bytecode(
+    plugin_id: &str,
+    source_js: &str,
+    limits: SandboxLimits,
+) -> Result<Vec<u8>> {
     let rt = Runtime::new()
         .map_err(|e| CoreError::PluginRuntime(format!("init quickjs compiler: {e}")))?;
-    rt.set_memory_limit(16 * 1024 * 1024);
+    rt.set_memory_limit(limits.memory_bytes);
+    rt.set_max_stack_size(QUICKJS_STACK_LIMIT_BYTES);
+
+    let deadline = Instant::now() + Duration::from_millis(limits.timeout_ms.max(1));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timed_out_irq = Arc::clone(&timed_out);
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        let expired = Instant::now() >= deadline;
+        if expired {
+            timed_out_irq.store(true, Ordering::SeqCst);
+        }
+        expired
+    })));
+
     let ctx = Context::full(&rt)
         .map_err(|e| CoreError::PluginRuntime(format!("init compiler context: {e}")))?;
-    ctx.with(|ctx| {
+    let res = ctx.with(|ctx| {
         let module = Module::declare(ctx.clone(), format!("{plugin_id}.js"), source_js)
-            .map_err(|e| format_js_error(&ctx, e, "compile error"))?;
+            .map_err(|e| check_timeout_or_err(&ctx, e, &timed_out, limits.timeout_ms))?;
         module
             .write(WriteOptions::default())
-            .map_err(|e| format_js_error(&ctx, e, "bytecode write error"))
-    })
+            .map_err(|e| check_timeout_or_err(&ctx, e, &timed_out, limits.timeout_ms))
+    });
+    if timed_out.load(Ordering::SeqCst) {
+        return Err(CoreError::PluginTimeout(limits.timeout_ms));
+    }
+    res
 }
 
 fn execute_in_fresh_sandbox(
@@ -256,20 +286,27 @@ fn execute_in_fresh_sandbox(
     let rt = Runtime::new()
         .map_err(|e| CoreError::PluginRuntime(format!("init quickjs runtime: {e}")))?;
     rt.set_memory_limit(limits.memory_bytes);
-    rt.set_max_stack_size(512 * 1024);
+    rt.set_max_stack_size(QUICKJS_STACK_LIMIT_BYTES);
 
-    let deadline = Arc::new(Mutex::new(
-        Instant::now() + Duration::from_millis(limits.timeout_ms),
+    let now = Instant::now();
+    let wall_ms = limits.max_wall_clock_ms.max(limits.timeout_ms).max(1);
+    let wall_deadline = now + Duration::from_millis(wall_ms);
+    let cpu_deadline = Arc::new(Mutex::new(
+        (now + Duration::from_millis(limits.timeout_ms.max(1))).min(wall_deadline),
     ));
     let timed_out = Arc::new(AtomicBool::new(false));
+    let http_calls = Arc::new(AtomicUsize::new(0));
+    let outbound_calls = Arc::new(AtomicUsize::new(0));
 
-    let deadline_for_irq = Arc::clone(&deadline);
+    let cpu_deadline_for_irq = Arc::clone(&cpu_deadline);
     let timed_out_for_irq = Arc::clone(&timed_out);
     rt.set_interrupt_handler(Some(Box::new(move || {
-        let expired = deadline_for_irq
+        let now = Instant::now();
+        let cpu_expired = cpu_deadline_for_irq
             .lock()
-            .map(|d| Instant::now() >= *d)
+            .map(|d| now >= *d)
             .unwrap_or(true);
+        let expired = cpu_expired || now >= wall_deadline;
         if expired {
             timed_out_for_irq.store(true, Ordering::SeqCst);
         }
@@ -280,30 +317,80 @@ fn execute_in_fresh_sandbox(
         .map_err(|e| CoreError::PluginRuntime(format!("init quickjs context: {e}")))?;
 
     let manifest_for_host = manifest.clone();
-    let deadline_for_host = Arc::clone(&deadline);
-    let max_http_ms = limits.http_timeout_ms;
+    let cpu_deadline_for_host = Arc::clone(&cpu_deadline);
+    let timed_out_for_host = Arc::clone(&timed_out);
+    let http_calls_for_host = Arc::clone(&http_calls);
+    let outbound_calls_for_host = Arc::clone(&outbound_calls);
 
     let result = ctx.with(|ctx| -> Result<JsonValue> {
-        // 1. Build the host-call bridge closure (not placed on globalThis).
         let host_call = Function::new(
             ctx.clone(),
             move |op: String, payload_json: String| -> rquickjs::Result<String> {
-                let payload: JsonValue = serde_json::from_str(&payload_json).unwrap_or(JsonValue::Null);
-                let io_start = Instant::now();
-                let res = tokio_handle.block_on(dispatch_host_op(
-                    &manifest_for_host,
-                    bridge.as_ref(),
-                    &op,
-                    payload,
-                ));
-                // Give external HTTP I/O wait time back to the JS CPU budget (up to http_timeout_ms).
-                if op == "http.fetch"
-                    && let Ok(mut d) = deadline_for_host.lock()
-                {
-                    let wait = io_start.elapsed().min(Duration::from_millis(max_http_ms));
-                    *d += wait;
+                let remaining = wall_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || timed_out_for_host.load(Ordering::SeqCst) {
+                    timed_out_for_host.store(true, Ordering::SeqCst);
+                    let env = json!({
+                        "ok": false,
+                        "error": format!("plugin execution timed out after {wall_ms}ms")
+                    });
+                    return Ok(env.to_string());
                 }
-                let envelope = match res {
+
+                if op == "http.fetch" {
+                    let prev = http_calls_for_host.fetch_add(1, Ordering::SeqCst);
+                    if prev >= limits.max_http_requests {
+                        let env = json!({
+                            "ok": false,
+                            "error": format!(
+                                "per-invocation HTTP request cap ({}) exceeded",
+                                limits.max_http_requests
+                            )
+                        });
+                        return Ok(env.to_string());
+                    }
+                } else if is_outbound_action_op(&op) {
+                    let prev = outbound_calls_for_host.fetch_add(1, Ordering::SeqCst);
+                    if prev >= limits.max_outbound_actions {
+                        let env = json!({
+                            "ok": false,
+                            "error": format!(
+                                "per-invocation outbound action cap ({}) exceeded",
+                                limits.max_outbound_actions
+                            )
+                        });
+                        return Ok(env.to_string());
+                    }
+                }
+
+                let payload: JsonValue =
+                    serde_json::from_str(&payload_json).unwrap_or(JsonValue::Null);
+                let io_start = Instant::now();
+                let res = tokio_handle.block_on(async {
+                    tokio::time::timeout(
+                        remaining,
+                        dispatch_host_op(&manifest_for_host, bridge.as_ref(), &op, payload),
+                    )
+                    .await
+                });
+
+                let op_result = match res {
+                    Ok(inner) => inner,
+                    Err(_) => {
+                        timed_out_for_host.store(true, Ordering::SeqCst);
+                        Err(CoreError::PluginTimeout(wall_ms))
+                    }
+                };
+
+                if op == "http.fetch"
+                    && let Ok(mut d) = cpu_deadline_for_host.lock()
+                {
+                    let wait = io_start
+                        .elapsed()
+                        .min(Duration::from_millis(limits.http_timeout_ms));
+                    *d = (*d + wait).min(wall_deadline);
+                }
+
+                let envelope = match op_result {
                     Ok(val) => json!({ "ok": true, "value": val }),
                     Err(err) => json!({ "ok": false, "error": err.to_string() }),
                 };
@@ -312,8 +399,9 @@ fn execute_in_fresh_sandbox(
         )
         .map_err(|e| format_js_error(&ctx, e, "bridge setup error"))?;
 
-        // 2. Construct the capability-scoped `ctx` JS object.
         let capabilities = json!({
+            "sendText": manifest.requires.platform.contains(&PlatformCapability::SendText),
+            "reply": manifest.requires.platform.contains(&PlatformCapability::Reply),
             "store": manifest.requires.store,
             "scheduler": manifest.requires.scheduler,
             "http": !manifest.requires.http.is_empty(),
@@ -333,7 +421,6 @@ fn execute_in_fresh_sandbox(
             .call((host_call, meta_json, caps_json))
             .map_err(|e| format_js_error(&ctx, e, "ctx builder call error"))?;
 
-        // 3. Load cached bytecode module into this fresh context.
         // SAFETY: `bytecode` was just produced by QuickJS `Module::write` in this same process/version.
         let module = unsafe { Module::load(ctx.clone(), bytecode) }
             .map_err(|e| format_js_error(&ctx, e, "bytecode load error"))?;
@@ -349,7 +436,6 @@ fn execute_in_fresh_sandbox(
             ))
         })?;
 
-        // 4. Invoke the requested handler.
         let ret_val: Value = match invocation {
             PluginInvocation::Command { name, args, argv } => {
                 let commands: Object = plugin_obj.get("commands").map_err(|_| {
@@ -437,7 +523,6 @@ fn execute_in_fresh_sandbox(
             }
         };
 
-        // 5. If the handler returned a Promise (e.g. `async`), drain jobs and await its result.
         let final_val = if let Some(promise) = ret_val.as_promise().cloned() {
             drive_promise(&ctx, promise, &timed_out, limits.timeout_ms)?
         } else {
@@ -450,9 +535,21 @@ fn execute_in_fresh_sandbox(
     });
 
     if timed_out.load(Ordering::SeqCst) {
-        return Err(CoreError::PluginTimeout(limits.timeout_ms));
+        let reported_ms = if Instant::now() >= wall_deadline {
+            wall_ms
+        } else {
+            limits.timeout_ms
+        };
+        return Err(CoreError::PluginTimeout(reported_ms));
     }
     result
+}
+
+fn is_outbound_action_op(op: &str) -> bool {
+    matches!(
+        op,
+        "reply" | "replyAndBind" | "react" | "deleteMessage" | "sendPoll" | "sendDm"
+    )
 }
 
 fn drive_promise<'js>(
@@ -551,7 +648,15 @@ fn format_js_error(ctx: &Ctx<'_>, err: rquickjs::Error, label: &str) -> CoreErro
     CoreError::PluginRuntime(format!("{label}: {err}"))
 }
 
-/// Rust-side capability enforcement for every host bridge operation (defense in depth).
+fn ensure_platform_cap(manifest: &PluginManifest, cap: PlatformCapability) -> Result<()> {
+    if !manifest.requires.platform.contains(&cap) {
+        return Err(CoreError::CapabilityMissing(format!(
+            "plugin must declare `{cap}` in requires.platform"
+        )));
+    }
+    Ok(())
+}
+
 async fn dispatch_host_op(
     manifest: &PluginManifest,
     bridge: &dyn PluginHostBridge,
@@ -560,6 +665,7 @@ async fn dispatch_host_op(
 ) -> Result<JsonValue> {
     match op {
         "reply" => {
+            ensure_platform_cap(manifest, PlatformCapability::SendText)?;
             let text = payload["text"]
                 .as_str()
                 .ok_or_else(|| CoreError::PluginRuntime("reply requires string `text`".into()))?
@@ -570,20 +676,21 @@ async fn dispatch_host_op(
             } else {
                 ReplyOptions::default()
             };
-            if opts.media.is_some()
-                && !manifest
-                    .requires
-                    .platform
-                    .contains(&PlatformCapability::MediaSend)
-            {
-                return Err(CoreError::CapabilityMissing(
-                    "plugin must declare `media_send` in requires.platform to send media".into(),
-                ));
+            if opts.reply_to.is_some() {
+                ensure_platform_cap(manifest, PlatformCapability::Reply)?;
+            }
+            if !opts.mentions.is_empty() {
+                ensure_platform_cap(manifest, PlatformCapability::Mentions)?;
+            }
+            if opts.media.is_some() {
+                ensure_platform_cap(manifest, PlatformCapability::MediaSend)?;
             }
             let msg_id = bridge.reply(text, opts).await?;
             Ok(json!(msg_id))
         }
         "replyAndBind" => {
+            ensure_platform_cap(manifest, PlatformCapability::SendText)?;
+            ensure_platform_cap(manifest, PlatformCapability::Reply)?;
             let text = payload["text"]
                 .as_str()
                 .ok_or_else(|| {
@@ -592,20 +699,20 @@ async fn dispatch_host_op(
                 .to_string();
             let opts: BindSessionOptions = serde_json::from_value(payload["opts"].clone())
                 .map_err(|e| CoreError::PluginRuntime(format!("invalid bind options: {e}")))?;
+            if opts.session_id.trim().is_empty() {
+                return Err(CoreError::PluginRuntime(
+                    "replyAndBind requires a non-empty `sessionId`".into(),
+                ));
+            }
+            if !opts.mentions.is_empty() {
+                ensure_platform_cap(manifest, PlatformCapability::Mentions)?;
+            }
             let session_id = opts.session_id.clone();
             let msg_id = bridge.reply_and_bind(text, opts).await?;
             Ok(json!({ "messageId": msg_id, "sessionId": session_id }))
         }
         "react" => {
-            if !manifest
-                .requires
-                .platform
-                .contains(&PlatformCapability::Reactions)
-            {
-                return Err(CoreError::CapabilityMissing(
-                    "plugin must declare `reactions` in requires.platform".into(),
-                ));
-            }
+            ensure_platform_cap(manifest, PlatformCapability::Reactions)?;
             let message_id = payload["messageId"]
                 .as_str()
                 .ok_or_else(|| CoreError::PluginRuntime("react requires `messageId`".into()))?
@@ -618,15 +725,7 @@ async fn dispatch_host_op(
             Ok(JsonValue::Null)
         }
         "deleteMessage" => {
-            if !manifest
-                .requires
-                .platform
-                .contains(&PlatformCapability::DeleteMessage)
-            {
-                return Err(CoreError::CapabilityMissing(
-                    "plugin must declare `delete_message` in requires.platform".into(),
-                ));
-            }
+            ensure_platform_cap(manifest, PlatformCapability::DeleteMessage)?;
             let message_id = payload["messageId"]
                 .as_str()
                 .ok_or_else(|| {
@@ -637,15 +736,7 @@ async fn dispatch_host_op(
             Ok(JsonValue::Null)
         }
         "sendPoll" => {
-            if !manifest
-                .requires
-                .platform
-                .contains(&PlatformCapability::Polls)
-            {
-                return Err(CoreError::CapabilityMissing(
-                    "plugin must declare `polls` in requires.platform".into(),
-                ));
-            }
+            ensure_platform_cap(manifest, PlatformCapability::Polls)?;
             let question = payload["question"]
                 .as_str()
                 .ok_or_else(|| CoreError::PluginRuntime("sendPoll requires `question`".into()))?
@@ -657,15 +748,7 @@ async fn dispatch_host_op(
             Ok(json!(msg_id))
         }
         "sendDm" => {
-            if !manifest
-                .requires
-                .platform
-                .contains(&PlatformCapability::DmInitiate)
-            {
-                return Err(CoreError::CapabilityMissing(
-                    "plugin must declare `dm_initiate` in requires.platform".into(),
-                ));
-            }
+            ensure_platform_cap(manifest, PlatformCapability::DmInitiate)?;
             let user_id = payload["userId"]
                 .as_str()
                 .ok_or_else(|| CoreError::PluginRuntime("sendDm requires `userId`".into()))?
@@ -814,8 +897,6 @@ fn ensure_scheduler(manifest: &PluginManifest) -> Result<()> {
     Ok(())
 }
 
-/// JS bootstrap that creates a clean, capability-scoped `ctx` object without leaking
-/// the raw host bridge onto `globalThis`.
 const CTX_BUILDER_JS: &str = r#"(function(hostCall, metaJson, capsJson) {
   const meta = JSON.parse(metaJson);
   const caps = JSON.parse(capsJson);
@@ -849,14 +930,18 @@ const CTX_BUILDER_JS: &str = r#"(function(hostCall, metaJson, capsJson) {
     log(message) {
       invoke("log", { message: String(message) });
     },
-    reply(text, opts) {
-      return invoke("reply", { text: String(text), opts: opts || null });
-    },
-    replyAndBind(text, opts) {
-      return invoke("replyAndBind", { text: String(text), opts: opts || {} });
-    },
   };
 
+  if (caps.sendText) {
+    ctx.reply = function(text, opts) {
+      return invoke("reply", { text: String(text), opts: opts || null });
+    };
+  }
+  if (caps.sendText && caps.reply) {
+    ctx.replyAndBind = function(text, opts) {
+      return invoke("replyAndBind", { text: String(text), opts: opts || {} });
+    };
+  }
   if (caps.reactions) {
     ctx.react = function(messageId, emoji) {
       return invoke("react", { messageId: String(messageId), emoji: String(emoji) });
@@ -990,6 +1075,7 @@ mod tests {
     struct MockBridge {
         replies: Mutex<Vec<String>>,
         kv: Mutex<HashMap<String, JsonValue>>,
+        http_delay_ms: u64,
     }
 
     #[async_trait]
@@ -1075,6 +1161,9 @@ mod tests {
             Ok(vec![])
         }
         async fn http_fetch(&self, _req: HttpRequest) -> Result<HttpResponse> {
+            if self.http_delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.http_delay_ms)).await;
+            }
             Ok(HttpResponse {
                 status: 200,
                 headers: HashMap::new(),
@@ -1135,6 +1224,7 @@ mod tests {
         let bridge = Arc::new(MockBridge::default());
         let limits = SandboxLimits {
             timeout_ms: 80,
+            max_wall_clock_ms: 500,
             ..SandboxLimits::default()
         };
 
@@ -1154,11 +1244,119 @@ mod tests {
             .await;
 
         assert!(matches!(res, Err(CoreError::PluginTimeout(80))));
-        assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "timeout kill took too long: {:?}",
-            start.elapsed()
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn http_loop_hits_request_cap_and_wall_clock_ceiling() {
+        let rt = PluginRuntime::new();
+        let plugin = make_plugin(
+            "httploop",
+            PluginRequires {
+                http: vec!["api.example.com".into()],
+                ..PluginRequires::default()
+            },
+            r#"export default {
+                commands: {
+                    run(ctx) {
+                        for (let i = 0; i < 20; i++) {
+                            ctx.http.get("https://api.example.com/slow");
+                        }
+                    }
+                }
+            };"#,
         );
+        let bridge = Arc::new(MockBridge {
+            http_delay_ms: 150,
+            ..MockBridge::default()
+        });
+        let limits = SandboxLimits {
+            timeout_ms: 200,
+            http_timeout_ms: 500,
+            max_wall_clock_ms: 250,
+            max_http_requests: 10,
+            ..SandboxLimits::default()
+        };
+        let res = rt
+            .execute(
+                &plugin,
+                PluginInvocation::Command {
+                    name: "run".into(),
+                    args: String::new(),
+                    argv: vec![],
+                },
+                make_ctx("httploop", "r1"),
+                limits,
+                bridge,
+            )
+            .await;
+        assert!(matches!(res, Err(CoreError::PluginTimeout(_))));
+
+        let fast_bridge = Arc::new(MockBridge::default());
+        let cap_limits = SandboxLimits {
+            max_http_requests: 2,
+            ..SandboxLimits::default()
+        };
+        let cap_res = rt
+            .execute(
+                &plugin,
+                PluginInvocation::Command {
+                    name: "run".into(),
+                    args: String::new(),
+                    argv: vec![],
+                },
+                make_ctx("httploop", "r1"),
+                cap_limits,
+                fast_bridge,
+            )
+            .await;
+        assert!(
+            cap_res
+                .unwrap_err()
+                .to_string()
+                .contains("per-invocation HTTP request cap")
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_action_cap_blocks_spam_amplification() {
+        let rt = PluginRuntime::new();
+        let plugin = make_plugin(
+            "spammer",
+            PluginRequires {
+                platform: vec![PlatformCapability::SendText],
+                ..PluginRequires::default()
+            },
+            r#"export default {
+                commands: {
+                    run(ctx) {
+                        for (let i = 0; i < 10; i++) {
+                            ctx.reply("spam " + i);
+                        }
+                    }
+                }
+            };"#,
+        );
+        let bridge = Arc::new(MockBridge::default());
+        let limits = SandboxLimits {
+            max_outbound_actions: 3,
+            ..SandboxLimits::default()
+        };
+        let res = rt
+            .execute(
+                &plugin,
+                PluginInvocation::Command {
+                    name: "run".into(),
+                    args: String::new(),
+                    argv: vec![],
+                },
+                make_ctx("spammer", "r1"),
+                limits,
+                bridge.clone(),
+            )
+            .await;
+        assert!(res.is_err());
+        assert_eq!(bridge.replies.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]
@@ -1199,10 +1397,7 @@ mod tests {
                 bridge,
             )
             .await;
-        assert!(
-            res.is_err(),
-            "expected OOM allocation to fail inside 2MB sandbox"
-        );
+        assert!(res.is_err());
     }
 
     #[tokio::test]
@@ -1227,7 +1422,6 @@ mod tests {
         );
         let bridge = Arc::new(MockBridge::default());
 
-        // Room 1 mutates module-scope variable & globalThis
         let r1 = rt
             .execute(
                 &plugin,
@@ -1244,7 +1438,6 @@ mod tests {
             .unwrap();
         assert_eq!(r1["leaked"], json!("room1-secret"));
 
-        // Room 2 gets a fresh context from cached bytecode — sees ZERO state from Room 1
         let r2 = rt
             .execute(
                 &plugin,
@@ -1264,9 +1457,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capability_gating_only_exposes_declared_apis() {
+    async fn capability_gating_enforces_send_text_reply_mentions_and_session_id() {
         let rt = PluginRuntime::new();
-        // Minimal plugin with no store, scheduler, http, or reactions
         let minimal = make_plugin(
             "minimal",
             PluginRequires::default(),
@@ -1278,7 +1470,8 @@ mod tests {
                             hasSchedule: typeof ctx.schedule !== "undefined",
                             hasHttp: typeof ctx.http !== "undefined",
                             hasReact: typeof ctx.react !== "undefined",
-                            hasReply: typeof ctx.reply === "function",
+                            hasReply: typeof ctx.reply !== "undefined",
+                            hasReplyAndBind: typeof ctx.replyAndBind !== "undefined",
                             hasHostLeak: typeof globalThis.__malabar_host_call !== "undefined",
                         };
                     }
@@ -1307,19 +1500,82 @@ mod tests {
                 "hasSchedule": false,
                 "hasHttp": false,
                 "hasReact": false,
-                "hasReply": true,
+                "hasReply": false,
+                "hasReplyAndBind": false,
                 "hasHostLeak": false,
             })
         );
 
-        // Plugin with store + scheduler + http gets those APIs and can call them
+        let text_only = make_plugin(
+            "textonly",
+            PluginRequires {
+                platform: vec![PlatformCapability::SendText],
+                ..PluginRequires::default()
+            },
+            r#"export default {
+                commands: {
+                    run(ctx) {
+                        ctx.reply("hi", { mentions: ["u2"] });
+                    }
+                }
+            };"#,
+        );
+        let mention_err = rt
+            .execute(
+                &text_only,
+                PluginInvocation::Command {
+                    name: "run".into(),
+                    args: String::new(),
+                    argv: vec![],
+                },
+                make_ctx("textonly", "r1"),
+                SandboxLimits::default(),
+                bridge.clone(),
+            )
+            .await;
+        assert!(mention_err.unwrap_err().to_string().contains("mentions"));
+
+        let bad_bind = make_plugin(
+            "badbind",
+            PluginRequires {
+                platform: vec![PlatformCapability::SendText, PlatformCapability::Reply],
+                ..PluginRequires::default()
+            },
+            r#"export default {
+                commands: {
+                    run(ctx) {
+                        ctx.replyAndBind("prompt", { sessionId: "   " });
+                    }
+                }
+            };"#,
+        );
+        assert!(
+            rt.execute(
+                &bad_bind,
+                PluginInvocation::Command {
+                    name: "run".into(),
+                    args: String::new(),
+                    argv: vec![],
+                },
+                make_ctx("badbind", "r1"),
+                SandboxLimits::default(),
+                bridge.clone(),
+            )
+            .await
+            .is_err()
+        );
+
         let full = make_plugin(
             "full",
             PluginRequires {
                 store: true,
                 scheduler: true,
                 http: vec!["api.example.com".into()],
-                platform: vec![PlatformCapability::Reactions],
+                platform: vec![
+                    PlatformCapability::SendText,
+                    PlatformCapability::Reply,
+                    PlatformCapability::Reactions,
+                ],
                 hooks: vec![],
             },
             r#"export default {

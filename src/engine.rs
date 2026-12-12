@@ -1453,7 +1453,8 @@ mod tests {
         reg.register_inline(
             &json!({
                 "id": "p1", "name": "P1", "version": "1.0.0", "entry": "index.js",
-                "commands": [{"name": "roll", "description": "roll 1"}]
+                "commands": [{"name": "roll", "description": "roll 1"}],
+                "requires": { "platform": ["send_text"] }
             })
             .to_string(),
             "export default { commands: { roll(ctx) { ctx.reply('from-p1'); } } };",
@@ -1463,7 +1464,8 @@ mod tests {
         reg.register_inline(
             &json!({
                 "id": "p2", "name": "P2", "version": "1.0.0", "entry": "index.js",
-                "commands": [{"name": "roll", "description": "roll 2"}]
+                "commands": [{"name": "roll", "description": "roll 2"}],
+                "requires": { "platform": ["send_text"] }
             })
             .to_string(),
             "export default { commands: { roll(ctx) { ctx.reply('from-p2'); } } };",
@@ -1558,7 +1560,8 @@ mod tests {
             &json!({
                 "id": "vault", "name": "Vault", "version": "1.0.0", "entry": "index.js",
                 "commands": [{"name": "check", "description": "check secret"}],
-                "config": [{"key": "api_key", "type": "string", "secret": true, "required": true, "description": "API key"}]
+                "config": [{"key": "api_key", "type": "string", "secret": true, "required": true, "description": "API key"}],
+                "requires": { "platform": ["send_text"] }
             })
             .to_string(),
             "export default { commands: { check(ctx) { ctx.reply('len=' + (ctx.config.get('api_key') || '').length); } } };",
@@ -1808,7 +1811,7 @@ mod tests {
                     {"name": "ask", "description": "ask"},
                     {"name": "count", "description": "count"}
                 ],
-                "requires": { "store": true, "scheduler": true }
+                "requires": { "platform": ["send_text", "reply"], "store": true, "scheduler": true }
             })
             .to_string(),
             r#"export default {
@@ -1837,7 +1840,10 @@ mod tests {
         )
         .unwrap();
 
-        let (engine, adapter, group, _) = setup_engine(reg, &[PlatformCapability::SendText]);
+        let (engine, adapter, group, _) = setup_engine(
+            reg,
+            &[PlatformCapability::SendText, PlatformCapability::Reply],
+        );
         engine
             .handle_event(msg_event(
                 &group,
@@ -2046,7 +2052,7 @@ mod tests {
             json!({
                 "id": "evolver", "name": "Evolver", "version": "1.0.0", "entry": "index.js",
                 "commands": [{"name": "ver", "description": "check version"}],
-                "requires": { "store": true }
+                "requires": { "platform": ["send_text"], "store": true }
             })
             .to_string(),
         )
@@ -2116,7 +2122,7 @@ mod tests {
             json!({
                 "id": "evolver", "name": "Evolver", "version": "2.0.0", "entry": "index.js",
                 "commands": [{"name": "ver", "description": "check version"}],
-                "requires": { "store": true }
+                "requires": { "platform": ["send_text"], "store": true }
             })
             .to_string(),
         )
@@ -2167,7 +2173,7 @@ mod tests {
             json!({
                 "id": "evolver", "name": "Evolver", "version": "3.0.0", "entry": "index.js",
                 "commands": [{"name": "ver", "description": "check version"}],
-                "requires": { "store": true }
+                "requires": { "platform": ["send_text"], "store": true }
             })
             .to_string(),
         )
@@ -2211,7 +2217,7 @@ mod tests {
             &json!({
                 "id": "web", "name": "Web", "version": "1.0.0", "entry": "index.js",
                 "commands": [{"name": "ping", "description": "ping"}],
-                "requires": { "http": ["*"] }
+                "requires": { "platform": ["send_text"], "http": ["*"] }
             })
             .to_string(),
             "export default { commands: { ping(ctx) { ctx.reply('pong:' + ctx.prefix); } } };",
