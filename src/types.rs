@@ -90,7 +90,7 @@ pub struct RoomSettings {
 impl Default for RoomSettings {
     fn default() -> Self {
         Self {
-            prefix: "!".to_string(),
+            prefix: ".".to_string(),
             room_kind: None,
         }
     }

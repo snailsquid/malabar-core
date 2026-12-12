@@ -1457,7 +1457,7 @@ impl EngineHostBridge {
 
 fn strip_secret_command(text: &str) -> Option<&str> {
     let head = text.get(..7)?;
-    if !head.eq_ignore_ascii_case("!secret") {
+    if !head.eq_ignore_ascii_case(".secret") {
         return None;
     }
     let tail = &text[7..];
@@ -1676,7 +1676,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!enable p1",
+                ".enable p1",
                 None,
             ))
             .await
@@ -1688,7 +1688,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!enable p2",
+                ".enable p2",
                 None,
             ))
             .await
@@ -1700,7 +1700,7 @@ mod tests {
                 RoomKind::Group,
                 "bob",
                 false,
-                "!roll",
+                ".roll",
                 None,
             ))
             .await
@@ -1713,7 +1713,7 @@ mod tests {
                 RoomKind::Group,
                 "bob",
                 false,
-                "!p2:roll",
+                ".p2:roll",
                 None,
             ))
             .await
@@ -1726,7 +1726,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!alias foo:bar p2:roll",
+                ".alias foo:bar p2:roll",
                 None,
             ))
             .await
@@ -1739,7 +1739,33 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!alias roll p2:roll",
+                ".alias ..roll p2:roll",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(adapter.messages().last().unwrap().contains("Invalid alias"));
+
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "admin",
+                true,
+                ".alias remove .",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(adapter.messages().last().unwrap().contains("Invalid alias"));
+
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "admin",
+                true,
+                ".alias roll p2:roll",
                 None,
             ))
             .await
@@ -1750,7 +1776,7 @@ mod tests {
                 RoomKind::Group,
                 "bob",
                 false,
-                "!roll",
+                ".roll",
                 None,
             ))
             .await
@@ -1796,7 +1822,7 @@ mod tests {
                 RoomKind::Group,
                 "admin1",
                 true,
-                "!enable vault",
+                ".enable vault",
                 None,
             ))
             .await
@@ -1808,7 +1834,7 @@ mod tests {
                 RoomKind::Group,
                 "admin1",
                 true,
-                "!prefix /",
+                ".prefix /",
                 None,
             ))
             .await
@@ -1819,13 +1845,13 @@ mod tests {
                 RoomKind::Group,
                 "admin1",
                 true,
-                "!Secret FOO my-accidental-secret",
+                ".Secret FOO my-accidental-secret",
                 None,
             ))
             .await
             .unwrap();
         let accidental = adapter.messages().last().unwrap().clone();
-        assert!(accidental.contains("Never use `!secret` in a group chat"));
+        assert!(accidental.contains("Never use `.secret` in a group chat"));
         assert!(!accidental.contains("hook-saw"));
 
         engine
@@ -1844,7 +1870,7 @@ mod tests {
             .last()
             .unwrap()
             .1
-            .split("!secret ")
+            .split(".secret ")
             .nth(1)
             .unwrap()
             .split_whitespace()
@@ -1859,7 +1885,7 @@ mod tests {
                 RoomKind::Dm,
                 "admin1",
                 false,
-                &format!("!SECRET   {pin_code}   not-a-num-secret"),
+                &format!(".SECRET   {pin_code}   not-a-num-secret"),
                 None,
             ))
             .await
@@ -1874,7 +1900,7 @@ mod tests {
                 RoomKind::Dm,
                 "admin1",
                 false,
-                &format!("!secret {pin_code} 9001"),
+                &format!(".secret {pin_code} 9001"),
                 None,
             ))
             .await
@@ -1901,7 +1927,7 @@ mod tests {
             .last()
             .unwrap()
             .1
-            .split("!secret ")
+            .split(".secret ")
             .nth(1)
             .unwrap()
             .split_whitespace()
@@ -1915,7 +1941,7 @@ mod tests {
                 RoomKind::Dm,
                 "admin1",
                 false,
-                &format!("!secret {code} opaque-token-val"),
+                &format!(".secret {code} opaque-token-val"),
                 None,
             ))
             .await
@@ -1974,7 +2000,7 @@ mod tests {
                 RoomKind::Dm,
                 "u1",
                 false,
-                "!enable pollx",
+                ".enable pollx",
                 None,
             ))
             .await
@@ -1993,7 +2019,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!enable pollx",
+                ".enable pollx",
                 None,
             ))
             .await
@@ -2026,7 +2052,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!enable crasher",
+                ".enable crasher",
                 None,
             ))
             .await
@@ -2037,7 +2063,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!enable crasher",
+                ".enable crasher",
                 None,
             ))
             .await
@@ -2050,7 +2076,7 @@ mod tests {
                     RoomKind::Group,
                     "bob",
                     false,
-                    "!boom",
+                    ".boom",
                     None,
                 ))
                 .await
@@ -2136,7 +2162,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!enable quiz",
+                ".enable quiz",
                 None,
             ))
             .await
@@ -2148,7 +2174,7 @@ mod tests {
                 RoomKind::Group,
                 "alice",
                 false,
-                "!ask",
+                ".ask",
                 None,
             ))
             .await
@@ -2190,7 +2216,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!disable quiz",
+                ".disable quiz",
                 None,
             ))
             .await
@@ -2201,7 +2227,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!enable quiz",
+                ".enable quiz",
                 None,
             ))
             .await
@@ -2212,7 +2238,7 @@ mod tests {
                 RoomKind::Group,
                 "alice",
                 false,
-                "!count",
+                ".count",
                 None,
             ))
             .await
@@ -2310,7 +2336,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!purge quiz",
+                ".purge quiz",
                 None,
             ))
             .await
@@ -2321,7 +2347,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!enable quiz",
+                ".enable quiz",
                 None,
             ))
             .await
@@ -2332,7 +2358,7 @@ mod tests {
                 RoomKind::Group,
                 "alice",
                 false,
-                "!count",
+                ".count",
                 None,
             ))
             .await
@@ -2396,7 +2422,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!enable evolver",
+                ".enable evolver",
                 None,
             ))
             .await
@@ -2407,7 +2433,7 @@ mod tests {
                 RoomKind::Group,
                 "bob",
                 false,
-                "!ver",
+                ".ver",
                 None,
             ))
             .await
@@ -2446,7 +2472,7 @@ mod tests {
                 RoomKind::Group,
                 "host1",
                 false,
-                "!host reload",
+                ".host reload",
                 None,
             ))
             .await
@@ -2457,7 +2483,7 @@ mod tests {
                 RoomKind::Group,
                 "bob",
                 false,
-                "!ver",
+                ".ver",
                 None,
             ))
             .await
@@ -2486,7 +2512,7 @@ mod tests {
                 RoomKind::Group,
                 "host1",
                 false,
-                "!host upgrade evolver",
+                ".host upgrade evolver",
                 None,
             ))
             .await
@@ -2495,7 +2521,7 @@ mod tests {
             adapter
                 .messages()
                 .iter()
-                .any(|m| m.contains("!purge evolver"))
+                .any(|m| m.contains(".purge evolver"))
         );
 
         engine
@@ -2504,7 +2530,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!enable evolver",
+                ".enable evolver",
                 None,
             ))
             .await
@@ -2549,7 +2575,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!enable overflow",
+                ".enable overflow",
                 None,
             ))
             .await
@@ -2560,7 +2586,7 @@ mod tests {
                 RoomKind::Group,
                 "bob",
                 false,
-                "!badstore",
+                ".badstore",
                 None,
             ))
             .await
@@ -2573,7 +2599,7 @@ mod tests {
                 RoomKind::Group,
                 "bob",
                 false,
-                "!badsched",
+                ".badsched",
                 None,
             ))
             .await
@@ -2611,7 +2637,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!enable web",
+                ".enable web",
                 None,
             ))
             .await
@@ -2630,7 +2656,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!prefix /",
+                ".prefix /",
                 None,
             ))
             .await
@@ -2654,7 +2680,7 @@ mod tests {
                 RoomKind::Group,
                 "host1",
                 false,
-                "!host status",
+                ".host status",
                 None,
             ))
             .await
@@ -2756,7 +2782,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!enable wild",
+                ".enable wild",
                 None,
             ))
             .await
@@ -2775,7 +2801,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!enable one",
+                ".enable one",
                 None,
             ))
             .await
@@ -2788,7 +2814,7 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!enable two",
+                ".enable two",
                 None,
             ))
             .await
@@ -2807,11 +2833,69 @@ mod tests {
                 RoomKind::Group,
                 "admin",
                 true,
-                "!enable one",
+                ".enable one",
                 None,
             ))
             .await
             .unwrap();
         assert!(adapter.messages().last().unwrap().contains("Enabled `one`"));
+    }
+
+    #[test]
+    fn dot_prefix_command_and_secret_parsing_edge_cases() {
+        for rejected in [
+            ".",
+            "..",
+            "...",
+            "... wait",
+            ". help",
+            "..foo",
+            ".env.local",
+            ".foo:",
+            ".:bar",
+            ".😀",
+            "!help",
+        ] {
+            assert_eq!(
+                parse_prefixed_command(rejected, "."),
+                None,
+                "expected {rejected:?} to be rejected"
+            );
+        }
+
+        assert_eq!(
+            parse_prefixed_command(".foo", "."),
+            Some(("foo".into(), ""))
+        );
+        assert_eq!(
+            parse_prefixed_command(".FOO   bar baz", "."),
+            Some(("foo".into(), "bar baz"))
+        );
+        assert_eq!(
+            parse_prefixed_command(".p2:roll 2d6", "."),
+            Some(("p2:roll".into(), "2d6"))
+        );
+        assert_eq!(
+            parse_prefixed_command(".foo 😀", "."),
+            Some(("foo".into(), "😀"))
+        );
+
+        assert_eq!(strip_secret_command(".secret"), Some(""));
+        assert_eq!(strip_secret_command(".secret CODE val"), Some("CODE val"));
+        assert_eq!(strip_secret_command(".SECRET\tCODE val"), Some("CODE val"));
+        for rejected in [
+            "!secret CODE val",
+            ".secrets",
+            ".secret.env",
+            "..secret CODE val",
+            ".😀secret",
+            ".secr😀",
+        ] {
+            assert_eq!(
+                strip_secret_command(rejected),
+                None,
+                "expected {rejected:?} to be rejected"
+            );
+        }
     }
 }

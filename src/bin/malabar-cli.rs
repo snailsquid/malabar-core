@@ -408,7 +408,7 @@ fn print_sim_help() {
         "\nSimulator meta-commands (start with `:`):\n  \
          :help                                 Show this simulator help\n  \
          :room group <name>                    Switch to a group room (e.g. `:room group general`)\n  \
-         :room dm                              Switch to a 1-on-1 DM with the bot (for `!secret`)\n  \
+         :room dm                              Switch to a 1-on-1 DM with the bot (for `.secret`)\n  \
          :user <name> [member|room_admin|host_admin]\n                                        \
          Switch sender & role (default: alice host_admin)\n  \
          :reply <msg_id> <text>                Quote-reply to a bot message ID (e.g. `:reply m4 1`)\n  \
@@ -416,10 +416,10 @@ fn print_sim_help() {
          :who                                  Show current room, user, and role\n  \
          :quit                                 Exit simulator\n\n\
          Try typing chat commands directly:\n  \
-         !market                               List available plugins\n  \
-         !enable greeter                       Enable the Room Greeter plugin\n  \
-         !enable quickpoll                     Enable the timed Quick Poll plugin\n  \
-         !help                                 See enabled commands"
+         .market                               List available plugins\n  \
+         .enable greeter                       Enable the Room Greeter plugin\n  \
+         .enable quickpoll                     Enable the timed Quick Poll plugin\n  \
+         .help                                 See enabled commands"
     );
 }
 
@@ -491,7 +491,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             "SQLite WAL"
         }
     );
-    println!("Type `:help` for simulator controls, or start with `!market` and `!help`.\n");
+    println!("Type `:help` for simulator controls, or start with `.market` and `.help`.\n");
 
     let stdin = BufReader::new(io::stdin());
     let mut lines = stdin.lines();

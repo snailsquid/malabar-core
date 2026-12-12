@@ -675,7 +675,7 @@ async fn cmd_config(
                     .contains(&PlatformCapability::DmInitiate)
             {
                 let dm_text = format!(
-                    "🔒 Secret config handoff for `{plugin_id}.{key}` (expires in 10 min).\nReply here with:\n`!secret {code} <your-secret-value>`"
+                    "🔒 Secret config handoff for `{plugin_id}.{key}` (expires in 10 min).\nReply here with:\n`.secret {code} <your-secret-value>`"
                 );
                 adapter
                     .execute(PlatformAction::SendDm {
@@ -699,7 +699,7 @@ async fn cmd_config(
                 "I sent you a DM with a one-time setup code (valid for 10 minutes).".to_string()
             } else {
                 format!(
-                    "Open a DM with me and send `!secret {code} <your-secret-value>` (valid for 10 minutes)."
+                    "Open a DM with me and send `.secret {code} <your-secret-value>` (valid for 10 minutes)."
                 )
             };
             return Ok(format!(
@@ -757,7 +757,7 @@ async fn cmd_secret(
 ) -> Result<String> {
     if event.room_kind != RoomKind::Dm {
         return Ok(
-            "⚠️ Never use `!secret` in a group chat — please delete your message and send it to me in a DM."
+            "⚠️ Never use `.secret` in a group chat — please delete your message and send it to me in a DM."
                 .into(),
         );
     }
@@ -781,7 +781,7 @@ async fn cmd_secret(
         .await?
     else {
         return Ok(
-            "❌ Invalid, expired, or unauthorized handoff code. Re-run `!config <plugin> <key>` in the group to get a fresh code."
+            "❌ Invalid, expired, or unauthorized handoff code. Re-run `.config <plugin> <key>` in the group to get a fresh code."
                 .into(),
         );
     };
@@ -908,7 +908,15 @@ async fn cmd_alias(
 
     let parts: Vec<&str> = trimmed.split_whitespace().collect();
     if parts.len() == 2 && (parts[0] == "remove" || parts[0] == "rm" || parts[0] == "delete") {
-        let bare = parts[1].trim_start_matches(prefix).to_ascii_lowercase();
+        let bare = parts[1]
+            .strip_prefix(prefix)
+            .unwrap_or(parts[1])
+            .to_ascii_lowercase();
+        if !is_valid_command_name(&bare) {
+            return Ok(format!(
+                "❌ Invalid alias name `{bare}` (use 1–32 lowercase letters, digits, `-`, or `_`)."
+            ));
+        }
         engine.persistence().delete_alias(&room_id, &bare).await?;
         return Ok(format!("✅ Removed alias `{prefix}{bare}`."));
     }
@@ -919,8 +927,14 @@ async fn cmd_alias(
         ));
     }
 
-    let bare = parts[0].trim_start_matches(prefix).to_ascii_lowercase();
-    let target = parts[1].trim_start_matches(prefix).to_ascii_lowercase();
+    let bare = parts[0]
+        .strip_prefix(prefix)
+        .unwrap_or(parts[0])
+        .to_ascii_lowercase();
+    let target = parts[1]
+        .strip_prefix(prefix)
+        .unwrap_or(parts[1])
+        .to_ascii_lowercase();
     if !is_valid_command_name(&bare) {
         return Ok(format!(
             "❌ Invalid alias name `{bare}` (use 1–32 lowercase letters, digits, `-`, or `_`)."
@@ -980,7 +994,7 @@ async fn cmd_prefix(
     }
     if new_prefix.chars().count() > 3 || new_prefix.chars().any(char::is_whitespace) {
         return Ok(
-            "❌ Prefix must be 1–3 non-whitespace characters (e.g. `!`, `/`, `.`, `?`).".into(),
+            "❌ Prefix must be 1–3 non-whitespace characters (e.g. `.`, `!`, `/`, `?`).".into(),
         );
     }
     let room_id = event.room.canonical_id();
