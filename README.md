@@ -1,5 +1,7 @@
 # malabar-core
 
+> **Full documentation:** See the **[Malabar Wiki](https://github.com/snailsquid/malabar-core/wiki)** for the all-in-one guide ([Using Malabar](https://github.com/snailsquid/malabar-core/wiki/Using-Malabar) · [Registry & Publishing](https://github.com/snailsquid/malabar-core/wiki/Registry-and-Publishing) · [Building a Plugin](https://github.com/snailsquid/malabar-core/wiki/Building-a-Plugin) · [Plugin API Reference](https://github.com/snailsquid/malabar-core/wiki/Plugin-API-Reference) · [Self-Hosting](https://github.com/snailsquid/malabar-core/wiki/Self-Hosting)).
+
 **malabar-core** is a hexagonal, sandboxed Rust + QuickJS command-plugin engine for cross-platform messaging (WhatsApp groups, Discord, Telegram, Slack, or custom bridges).
 
 External platform bridges, plugin marketplaces, and hosted billing/quota policies live outside this crate behind four clean trait boundaries.
