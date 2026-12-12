@@ -10,10 +10,10 @@ use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing_subscriber::EnvFilter;
 
 use malabar_core::{
-    ActionReceipt, AllowAllPolicy, EngineConfig, IncomingMessage, LocalFolderRegistry,
-    MalabarEngine, MemoryPersistence, PersistenceAdapter, PlatformAction, PlatformAdapter,
-    PlatformCapability, Result, RoomEvent, RoomEventKind, RoomKey, RoomKind, SecretBox, Sender,
-    SqlitePersistence,
+    ActionReceipt, AllowAllPolicy, CompositeRegistry, CoreError, EngineConfig, IncomingMessage,
+    IndexSource, LocalFolderRegistry, MalabarEngine, MarketplaceRegistry, MemoryPersistence,
+    PersistenceAdapter, PlatformAction, PlatformAdapter, PlatformCapability, RegistryAdapter,
+    Result, RoomEvent, RoomEventKind, RoomKey, RoomKind, SecretBox, Sender, SqlitePersistence,
 };
 
 struct CliPlatformAdapter {
@@ -158,67 +158,218 @@ impl SimRole {
     }
 }
 
+const CLI_HELP: &str = "\
+malabar-cli — Interactive local simulator for malabar-core
+
+OPTIONS:
+  --plugins <dir>          Local plugins directory (default: examples/plugins when --marketplace is unset;
+                           passing both layers local plugins over the marketplace)
+  --marketplace <url|path> Marketplace index.json https:// URL or local file
+                           (disables default examples/plugins unless --plugins is also passed)
+  --cache-dir <dir>        Git checkout cache directory for --marketplace (default: .malabar-cache)
+  --db <path>              SQLite database file (default: .malabar-cli.db)
+  --memory                 Use ephemeral in-memory persistence
+  --secret-key <pass>      Master passphrase for AES-256-GCM secret config";
+
+#[derive(Debug)]
 struct CliArgs {
     plugins_dir: PathBuf,
+    plugins_dir_explicit: bool,
+    marketplace: Option<IndexSource>,
+    cache_dir: PathBuf,
     db_path: Option<PathBuf>,
     in_memory: bool,
     secret_key: String,
     using_default_dev_secret: bool,
 }
 
-fn parse_args() -> CliArgs {
+#[derive(Debug)]
+enum ParseOutcome {
+    Help,
+    Run(CliArgs),
+}
+
+fn parse_index_source(src: &str) -> std::result::Result<IndexSource, String> {
+    let trimmed = src.trim();
+    if trimmed.is_empty() {
+        return Err("--marketplace value cannot be empty".into());
+    }
+    if trimmed.contains("://") {
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|e| format!("invalid --marketplace URL '{trimmed}': {e}"))?;
+        if parsed.scheme() != "https" {
+            return Err(format!(
+                "unsupported --marketplace URL scheme '{}' (only https:// URLs or local file paths are supported)",
+                parsed.scheme()
+            ));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("--marketplace URLs with embedded credentials are not allowed".into());
+        }
+        Ok(IndexSource::Url(parsed.to_string()))
+    } else {
+        Ok(IndexSource::File(PathBuf::from(trimmed)))
+    }
+}
+
+fn redact_index_source_for_display(src: &IndexSource) -> String {
+    match src {
+        IndexSource::Url(raw) => match url::Url::parse(raw) {
+            Ok(mut parsed) => {
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+                parsed.set_query(None);
+                parsed.set_fragment(None);
+                parsed.to_string()
+            }
+            Err(_) => raw.clone(),
+        },
+        IndexSource::File(path) => path.display().to_string(),
+        IndexSource::Inline(_) => "<inline>".into(),
+    }
+}
+
+fn next_flag_value(
+    flag: &str,
+    inline: Option<&str>,
+    args: &[String],
+    idx: &mut usize,
+    reject_flag_like: bool,
+) -> std::result::Result<String, String> {
+    let val = if let Some(v) = inline {
+        *idx += 1;
+        v.to_string()
+    } else if *idx + 1 < args.len() {
+        let v = args[*idx + 1].clone();
+        if reject_flag_like && v.starts_with("--") {
+            return Err(format!("missing value for {flag} (got flag '{v}')"));
+        }
+        *idx += 2;
+        v
+    } else {
+        return Err(format!("missing value for {flag}"));
+    };
+    if val.trim().is_empty() {
+        return Err(format!("{flag} value cannot be empty"));
+    }
+    Ok(val)
+}
+
+fn parse_args_from(
+    args: &[String],
+    env_secret: Option<String>,
+) -> std::result::Result<ParseOutcome, String> {
     let mut plugins_dir = PathBuf::from("examples/plugins");
+    let mut plugins_dir_explicit = false;
+    let mut marketplace = None;
+    let mut cache_dir = PathBuf::from(".malabar-cache");
+    let mut cache_dir_explicit = false;
     let mut db_path = Some(PathBuf::from(".malabar-cli.db"));
     let mut in_memory = false;
-    let (mut secret_key, mut using_default_dev_secret) = match std::env::var("MALABAR_SECRET_KEY") {
-        Ok(val) if !val.trim().is_empty() => (val, false),
+    let (mut secret_key, mut using_default_dev_secret) = match env_secret {
+        Some(val) if !val.trim().is_empty() => (val, false),
         _ => ("malabar-local-dev-passphrase".to_string(), true),
     };
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--plugins" if i + 1 < args.len() => {
-                plugins_dir = PathBuf::from(&args[i + 1]);
-                i += 2;
+        let raw = args[i].as_str();
+        let (flag, inline) = match raw.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (raw, None),
+        };
+        match flag {
+            "--plugins" => {
+                let v = next_flag_value("--plugins", inline, args, &mut i, true)?;
+                plugins_dir = PathBuf::from(v);
+                plugins_dir_explicit = true;
             }
-            "--db" if i + 1 < args.len() => {
-                db_path = Some(PathBuf::from(&args[i + 1]));
+            "--marketplace" => {
+                let v = next_flag_value("--marketplace", inline, args, &mut i, true)?;
+                marketplace = Some(parse_index_source(&v)?);
+            }
+            "--cache-dir" => {
+                let v = next_flag_value("--cache-dir", inline, args, &mut i, true)?;
+                cache_dir = PathBuf::from(v);
+                cache_dir_explicit = true;
+            }
+            "--db" => {
+                let v = next_flag_value("--db", inline, args, &mut i, true)?;
+                db_path = Some(PathBuf::from(v));
                 in_memory = false;
-                i += 2;
             }
             "--memory" => {
+                if inline.is_some() {
+                    return Err("--memory does not take a value".into());
+                }
                 in_memory = true;
                 db_path = None;
                 i += 1;
             }
-            "--secret-key" if i + 1 < args.len() => {
-                secret_key = args[i + 1].clone();
+            "--secret-key" => {
+                let v = next_flag_value("--secret-key", inline, args, &mut i, false)?;
+                secret_key = v;
                 using_default_dev_secret = false;
-                i += 2;
             }
             "-h" | "--help" => {
-                println!(
-                    "malabar-cli — Interactive local simulator for malabar-core\n\n\
-                     OPTIONS:\n  \
-                     --plugins <dir>       Local plugins directory (default: examples/plugins)\n  \
-                     --db <path>           SQLite database file (default: .malabar-cli.db)\n  \
-                     --memory              Use ephemeral in-memory persistence\n  \
-                     --secret-key <pass>   Master passphrase for AES-256-GCM secret config"
-                );
-                std::process::exit(0);
+                if inline.is_some() {
+                    return Err("--help does not take a value".into());
+                }
+                return Ok(ParseOutcome::Help);
             }
-            _ => i += 1,
+            other => return Err(format!("unknown argument '{other}' (try --help)")),
         }
     }
 
-    CliArgs {
+    if cache_dir_explicit && marketplace.is_none() {
+        return Err("--cache-dir requires --marketplace".into());
+    }
+
+    Ok(ParseOutcome::Run(CliArgs {
         plugins_dir,
+        plugins_dir_explicit,
+        marketplace,
+        cache_dir,
         db_path,
         in_memory,
         secret_key,
         using_default_dev_secret,
+    }))
+}
+
+async fn build_registry(cli: &CliArgs) -> Result<(Arc<dyn RegistryAdapter>, String)> {
+    if cli.plugins_dir_explicit && !cli.plugins_dir.is_dir() {
+        return Err(CoreError::Registry(format!(
+            "plugins directory '{}' does not exist or is not a directory",
+            cli.plugins_dir.display()
+        )));
+    }
+
+    match &cli.marketplace {
+        Some(source) => {
+            let market = Arc::new(MarketplaceRegistry::new(source.clone(), &cli.cache_dir));
+            market.reload().await?;
+            let market_summary = format!(
+                "marketplace ({}, cache: {})",
+                redact_index_source_for_display(source),
+                cli.cache_dir.display()
+            );
+            if cli.plugins_dir_explicit {
+                let local: Arc<dyn RegistryAdapter> =
+                    Arc::new(LocalFolderRegistry::new(&cli.plugins_dir)?);
+                let market_adapter: Arc<dyn RegistryAdapter> = market;
+                Ok((
+                    Arc::new(CompositeRegistry::new(vec![local, market_adapter])),
+                    format!("{} + {market_summary}", cli.plugins_dir.display()),
+                ))
+            } else {
+                Ok((market, market_summary))
+            }
+        }
+        None => Ok((
+            Arc::new(LocalFolderRegistry::new(&cli.plugins_dir)?),
+            cli.plugins_dir.display().to_string(),
+        )),
     }
 }
 
@@ -277,12 +428,24 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let cli = parse_args();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let cli = match parse_args_from(&raw_args, std::env::var("MALABAR_SECRET_KEY").ok()) {
+        Ok(ParseOutcome::Help) => {
+            println!("{CLI_HELP}");
+            return Ok(());
+        }
+        Ok(ParseOutcome::Run(cli)) => cli,
+        Err(msg) => {
+            eprintln!("Error: {msg}");
+            std::process::exit(2);
+        }
+    };
     if !cli.in_memory && cli.using_default_dev_secret {
         eprintln!(
             "Warning: using default local dev secret passphrase with persistent SQLite DB; set MALABAR_SECRET_KEY for real secrets."
         );
     }
+    let (registry, registry_summary) = build_registry(&cli).await?;
     let persistence: Arc<dyn PersistenceAdapter> = if cli.in_memory {
         Arc::new(MemoryPersistence::new())
     } else {
@@ -291,8 +454,6 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|| PathBuf::from(".malabar-cli.db"));
         Arc::new(SqlitePersistence::open(&path)?)
     };
-
-    let registry = Arc::new(LocalFolderRegistry::new(&cli.plugins_dir)?);
     let policy = Arc::new(AllowAllPolicy);
 
     let mut host_admins = HashSet::new();
@@ -323,8 +484,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     println!("║  Malabar Core — Interactive Chat & Plugin Simulator        ║");
     println!("╚════════════════════════════════════════════════════════════╝");
     println!(
-        "Plugins dir: {} | Persistence: {}",
-        cli.plugins_dir.display(),
+        "Registry: {registry_summary} | Persistence: {}",
         if cli.in_memory {
             "in-memory"
         } else {
@@ -524,5 +684,229 @@ async fn dispatch_user_message(
     };
     if let Err(e) = engine.handle_event(ev).await {
         println!("Error: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn vec_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_index_source_validates_schemes_case_whitespace_and_files() {
+        let url = "https://raw.githubusercontent.com/snailsquid/malabar-registry/main/index.json";
+        match parse_index_source(&format!("  {url}  ")).unwrap() {
+            IndexSource::Url(got) => assert_eq!(got, url),
+            other => panic!("expected Url, got {other:?}"),
+        }
+
+        match parse_index_source("HTTPS://EXAMPLE.COM/index.json").unwrap() {
+            IndexSource::Url(got) => assert_eq!(got, "https://example.com/index.json"),
+            other => panic!("expected normalized Url, got {other:?}"),
+        }
+
+        match parse_index_source("  ./index.json ").unwrap() {
+            IndexSource::File(p) => assert_eq!(p, PathBuf::from("./index.json")),
+            other => panic!("expected File, got {other:?}"),
+        }
+
+        for bad in [
+            "",
+            "   ",
+            "http://example.com/index.json",
+            "HTTP://example.com/index.json",
+            "file:///tmp/index.json",
+            "ftp://example.com/index.json",
+            "htps://example.com/index.json",
+            "https://user:pass@example.com/index.json",
+        ] {
+            assert!(
+                parse_index_source(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_index_source_strips_query_and_fragment() {
+        let src = IndexSource::Url("https://example.com/index.json?token=secret#frag".into());
+        assert_eq!(
+            redact_index_source_for_display(&src),
+            "https://example.com/index.json"
+        );
+    }
+
+    #[test]
+    fn parse_args_from_handles_valid_and_invalid_combinations() {
+        assert!(matches!(
+            parse_args_from(&vec_args(&["--help"]), None).unwrap(),
+            ParseOutcome::Help
+        ));
+
+        let ParseOutcome::Run(cli) = parse_args_from(
+            &vec_args(&[
+                "--marketplace=https://example.com/index.json",
+                "--cache-dir=/tmp/mcache",
+                "--plugins",
+                "/tmp/plugs",
+                "--memory",
+            ]),
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert!(cli.plugins_dir_explicit);
+        assert_eq!(cli.plugins_dir, PathBuf::from("/tmp/plugs"));
+        assert_eq!(cli.cache_dir, PathBuf::from("/tmp/mcache"));
+        assert!(cli.in_memory);
+        assert!(matches!(cli.marketplace, Some(IndexSource::Url(_))));
+
+        for bad in [
+            vec_args(&["--marketplace"]),
+            vec_args(&["--marketplace", "--memory"]),
+            vec_args(&["--marketplace="]),
+            vec_args(&["--marketplace", "http://example.com/index.json"]),
+            vec_args(&["--cache-dir", "/tmp/cache"]),
+            vec_args(&["--unknown-flag"]),
+            vec_args(&["--memory=true"]),
+        ] {
+            assert!(
+                parse_args_from(&bad, None).is_err(),
+                "expected {bad:?} to fail"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn build_registry_supports_local_marketplace_composite_and_fail_fast() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let local_dir = tmp.path().join("local-plugins");
+        let shared_dir = local_dir.join("shared");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        std::fs::write(
+            shared_dir.join("plugin.json"),
+            json!({
+                "id": "shared",
+                "name": "Local Shared",
+                "version": "2.0.0",
+                "description": "Local override",
+                "entry": "index.js"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(shared_dir.join("index.js"), "export default {};").unwrap();
+
+        let index_path = tmp.path().join("index.json");
+        let sha = "a".repeat(40);
+        std::fs::write(
+            &index_path,
+            json!({
+                "version": 1,
+                "plugins": [
+                    {
+                        "id": "shared",
+                        "name": "Market Shared",
+                        "version": "1.0.0",
+                        "description": "From marketplace",
+                        "repo_url": "https://github.com/example/shared.git",
+                        "pinned_sha": sha
+                    },
+                    {
+                        "id": "market_only",
+                        "name": "Market Only",
+                        "version": "1.0.0",
+                        "description": "Only in marketplace",
+                        "repo_url": "https://github.com/example/only.git",
+                        "pinned_sha": sha
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cache_dir = tmp.path().join("cache");
+
+        let local_cli = CliArgs {
+            plugins_dir: local_dir.clone(),
+            plugins_dir_explicit: true,
+            marketplace: None,
+            cache_dir: cache_dir.clone(),
+            db_path: None,
+            in_memory: true,
+            secret_key: "test".into(),
+            using_default_dev_secret: true,
+        };
+        let (reg, _) = build_registry(&local_cli).await.unwrap();
+        let list = reg.list(None).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "shared");
+        assert_eq!(list[0].source_label, "local");
+
+        let market_cli = CliArgs {
+            plugins_dir: local_dir.clone(),
+            plugins_dir_explicit: false,
+            marketplace: Some(IndexSource::File(index_path.clone())),
+            cache_dir: cache_dir.clone(),
+            db_path: None,
+            in_memory: true,
+            secret_key: "test".into(),
+            using_default_dev_secret: true,
+        };
+        let (reg, summary) = build_registry(&market_cli).await.unwrap();
+        assert!(summary.contains("cache:"));
+        let list = reg.list(None).await.unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|p| p.source_label == "marketplace"));
+
+        let composite_cli = CliArgs {
+            plugins_dir: local_dir,
+            plugins_dir_explicit: true,
+            marketplace: Some(IndexSource::File(index_path)),
+            cache_dir: cache_dir.clone(),
+            db_path: None,
+            in_memory: true,
+            secret_key: "test".into(),
+            using_default_dev_secret: true,
+        };
+        let (reg, _) = build_registry(&composite_cli).await.unwrap();
+        let list = reg.list(None).await.unwrap();
+        assert_eq!(list.len(), 2);
+        let shared = list.iter().find(|p| p.id == "shared").unwrap();
+        assert_eq!(shared.source_label, "local");
+        assert_eq!(shared.version.to_string(), "2.0.0");
+        let market_only = list.iter().find(|p| p.id == "market_only").unwrap();
+        assert_eq!(market_only.source_label, "marketplace");
+
+        let missing_plugins = CliArgs {
+            plugins_dir: tmp.path().join("does-not-exist"),
+            plugins_dir_explicit: true,
+            marketplace: None,
+            cache_dir: cache_dir.clone(),
+            db_path: None,
+            in_memory: true,
+            secret_key: "test".into(),
+            using_default_dev_secret: true,
+        };
+        assert!(build_registry(&missing_plugins).await.is_err());
+
+        let missing_market = CliArgs {
+            plugins_dir: PathBuf::from("examples/plugins"),
+            plugins_dir_explicit: false,
+            marketplace: Some(IndexSource::File(tmp.path().join("missing-index.json"))),
+            cache_dir,
+            db_path: None,
+            in_memory: true,
+            secret_key: "test".into(),
+            using_default_dev_secret: true,
+        };
+        assert!(build_registry(&missing_market).await.is_err());
     }
 }

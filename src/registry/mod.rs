@@ -815,6 +815,20 @@ impl MarketplaceRegistry {
                 .map_err(|e| CoreError::Registry(format!("index read join error: {e}")))?
             }
             IndexSource::Url(url) => {
+                let parsed = Url::parse(url.trim()).map_err(|e| {
+                    CoreError::Registry(format!("invalid marketplace index URL '{url}': {e}"))
+                })?;
+                if parsed.scheme() != "https" {
+                    return Err(CoreError::Registry(format!(
+                        "marketplace index URL must use https:// (got '{}')",
+                        parsed.scheme()
+                    )));
+                }
+                if !parsed.username().is_empty() || parsed.password().is_some() {
+                    return Err(CoreError::Registry(
+                        "marketplace index URLs with embedded credentials are not allowed".into(),
+                    ));
+                }
                 let limits = SandboxLimits {
                     http_timeout_ms: 10_000,
                     http_max_bytes: MAX_INDEX_JSON_BYTES,
@@ -824,7 +838,7 @@ impl MarketplaceRegistry {
                     .execute(
                         HttpRequest {
                             method: "GET".into(),
-                            url: url.clone(),
+                            url: parsed.to_string(),
                             headers: HashMap::new(),
                             body: None,
                         },
@@ -1580,5 +1594,21 @@ mod tests {
             .with_allow_local_file_urls(true);
         let reloaded_custom = restarted.load("mycustom").await.unwrap();
         assert_eq!(reloaded_custom.source_js, "// custom v1");
+    }
+
+    #[tokio::test]
+    async fn marketplace_rejects_plaintext_http_and_credentialed_index_urls() {
+        let tmp = tempdir().unwrap();
+        for bad in [
+            "http://raw.githubusercontent.com/snailsquid/malabar-registry/main/index.json",
+            "https://user:pass@raw.githubusercontent.com/snailsquid/malabar-registry/main/index.json",
+            "ftp://example.com/index.json",
+        ] {
+            let reg = MarketplaceRegistry::new(IndexSource::Url(bad.into()), tmp.path());
+            assert!(
+                reg.reload().await.is_err(),
+                "expected index URL '{bad}' to be rejected"
+            );
+        }
     }
 }
