@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::{Component, Path};
 
 use chrono::{DateTime, Utc};
 use semver::Version;
@@ -6,7 +7,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{CoreError, Result};
 
-/// Globally unique room identifier: `(adapter_instance_id, platform, remote_room_id)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RoomKey {
     pub adapter_instance_id: String,
@@ -27,7 +27,6 @@ impl RoomKey {
         }
     }
 
-    /// Collision-free canonical key for storage partitioning.
     pub fn canonical_id(&self) -> String {
         serde_json::to_string(&(
             &self.adapter_instance_id,
@@ -37,7 +36,6 @@ impl RoomKey {
         .expect("tuple of strings always serializes")
     }
 
-    /// Parse back a canonical room ID produced by `RoomKey::canonical_id`.
     pub fn from_canonical_id(id: &str) -> Option<Self> {
         let (adapter_instance_id, platform, remote_room_id): (String, String, String) =
             serde_json::from_str(id).ok()?;
@@ -85,12 +83,15 @@ pub struct Sender {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomSettings {
     pub prefix: String,
+    #[serde(default)]
+    pub room_kind: Option<RoomKind>,
 }
 
 impl Default for RoomSettings {
     fn default() -> Self {
         Self {
             prefix: "!".to_string(),
+            room_kind: None,
         }
     }
 }
@@ -140,7 +141,6 @@ pub enum AttachmentKind {
     Sticker,
 }
 
-/// Lightweight attachment metadata (Core never stores binary blobs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentMeta {
     pub kind: AttachmentKind,
@@ -352,7 +352,6 @@ pub struct PluginManifest {
 }
 
 impl PluginManifest {
-    /// Validate manifest fields at the trust boundary before loading.
     pub fn validate(&self) -> Result<()> {
         if self.id.is_empty() || self.id.len() > 32 {
             return Err(CoreError::InvalidManifest(
@@ -369,16 +368,7 @@ impl PluginManifest {
                 self.id
             )));
         }
-        if self.entry.is_empty()
-            || self.entry.contains("..")
-            || self.entry.starts_with('/')
-            || self.entry.starts_with('\\')
-        {
-            return Err(CoreError::InvalidManifest(format!(
-                "invalid entry path '{}': must be a relative path inside the plugin directory",
-                self.entry
-            )));
-        }
+        validate_relative_entry_path(&self.entry)?;
         let mut seen_cmds = HashSet::new();
         for cmd in &self.commands {
             if cmd.name.is_empty()
@@ -407,6 +397,12 @@ impl PluginManifest {
                     cfg.key
                 )));
             }
+            if cfg.secret && cfg.default.is_some() {
+                return Err(CoreError::InvalidManifest(format!(
+                    "secret config field '{}' must not specify a plaintext default",
+                    cfg.key
+                )));
+            }
         }
         Ok(())
     }
@@ -422,6 +418,38 @@ impl PluginManifest {
             .filter(|c| !supported.contains(c))
             .collect()
     }
+}
+
+fn validate_relative_entry_path(entry: &str) -> Result<()> {
+    if entry.is_empty() || entry.contains('\\') || entry.contains('\0') {
+        return Err(CoreError::InvalidManifest(format!(
+            "invalid entry path '{entry}': must be a relative path inside the plugin directory"
+        )));
+    }
+    let path = Path::new(entry);
+    if path.is_absolute() {
+        return Err(CoreError::InvalidManifest(format!(
+            "invalid entry path '{entry}': absolute paths are not allowed"
+        )));
+    }
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CoreError::InvalidManifest(format!(
+                    "invalid entry path '{entry}': path traversal is not allowed"
+                )));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(CoreError::InvalidManifest(format!(
+            "invalid entry path '{entry}': must reference a file"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -473,7 +501,6 @@ pub struct ReplySession {
 pub enum JobSchedule {
     OneShot {
         run_at: DateTime<Utc>,
-        /// Max overdue delay before dropping on restart (None = engine default 1h).
         max_delay_secs: Option<u64>,
     },
     Cron {
@@ -521,6 +548,9 @@ pub struct SandboxLimits {
     pub timeout_ms: u64,
     pub http_timeout_ms: u64,
     pub http_max_bytes: usize,
+    pub max_wall_clock_ms: u64,
+    pub max_http_requests: usize,
+    pub max_outbound_actions: usize,
 }
 
 impl Default for SandboxLimits {
@@ -530,6 +560,9 @@ impl Default for SandboxLimits {
             timeout_ms: 2_000,
             http_timeout_ms: 5_000,
             http_max_bytes: 512 * 1024,
+            max_wall_clock_ms: 15_000,
+            max_http_requests: 5,
+            max_outbound_actions: 10,
         }
     }
 }
@@ -546,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_rejects_path_traversal_and_bad_id() {
+    fn manifest_rejects_path_traversal_and_bad_id_but_allows_double_dots_in_filename() {
         let mut m = PluginManifest {
             id: "bad/id".into(),
             name: "Bad".into(),
@@ -563,6 +596,9 @@ mod tests {
         m.id = "good_id".into();
         m.entry = "../escape.js".into();
         assert!(m.validate().is_err());
+
+        m.entry = "dist/a..b.js".into();
+        assert!(m.validate().is_ok());
 
         m.entry = "dist/index.js".into();
         assert!(m.validate().is_ok());

@@ -7,7 +7,8 @@ use serde_json::Value;
 
 use crate::ports::PersistenceAdapter;
 use crate::types::{
-    AuditEntry, DmSecretHandoff, ReplySession, RoomPluginState, RoomSettings, ScheduledJob,
+    AuditEntry, DmSecretHandoff, ReplySession, RoomKind, RoomPluginState, RoomSettings,
+    ScheduledJob,
 };
 use crate::{CoreError, Result};
 
@@ -17,25 +18,16 @@ type KvEntry = (Value, Option<DateTime<Utc>>);
 #[derive(Debug, Default)]
 struct MemoryState {
     room_settings: HashMap<String, RoomSettings>,
-    /// (room_id, plugin_id) -> state
     room_plugins: HashMap<(String, String), RoomPluginState>,
-    /// (room_id, bare_cmd) -> "plugin:cmd"
     aliases: HashMap<(String, String), String>,
-    /// (room_id, plugin_id, key) -> value
     config: HashMap<ScopedKey, Value>,
-    /// (room_id, plugin_id, key) -> (value, expires_at)
     kv: HashMap<ScopedKey, KvEntry>,
-    /// (room_id, message_id) -> session
     reply_sessions: HashMap<(String, String), ReplySession>,
-    /// (room_id, plugin_id, job_id) -> job
     jobs: HashMap<(String, String, String), ScheduledJob>,
-    /// code -> handoff
     handoffs: HashMap<String, DmSecretHandoff>,
-    /// audit entries in append order
     audit: Vec<AuditEntry>,
 }
 
-/// In-memory `PersistenceAdapter` for unit tests and ephemeral runs.
 #[derive(Debug, Default)]
 pub struct MemoryPersistence {
     state: RwLock<MemoryState>,
@@ -72,6 +64,15 @@ impl PersistenceAdapter for MemoryPersistence {
             .entry(room_id.to_string())
             .or_default()
             .prefix = prefix.to_string();
+        Ok(())
+    }
+
+    async fn set_room_kind(&self, room_id: &str, kind: RoomKind) -> Result<()> {
+        let mut s = self.write_state()?;
+        s.room_settings
+            .entry(room_id.to_string())
+            .or_default()
+            .room_kind = Some(kind);
         Ok(())
     }
 
@@ -308,6 +309,35 @@ impl PersistenceAdapter for MemoryPersistence {
         Ok(s.reply_sessions.get(&key).cloned())
     }
 
+    async fn consume_reply_session(
+        &self,
+        room_id: &str,
+        message_id: &str,
+        user_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ReplySession>> {
+        let mut s = self.write_state()?;
+        let key = (room_id.to_string(), message_id.to_string());
+        let Some(session) = s.reply_sessions.get(&key).cloned() else {
+            return Ok(None);
+        };
+        if session.expires_at <= now {
+            s.reply_sessions.remove(&key);
+            return Ok(None);
+        }
+        if session
+            .only_user_id
+            .as_deref()
+            .is_some_and(|allowed| allowed != user_id)
+        {
+            return Ok(None);
+        }
+        if session.single_use {
+            s.reply_sessions.remove(&key);
+        }
+        Ok(Some(session))
+    }
+
     async fn delete_reply_session(&self, room_id: &str, message_id: &str) -> Result<()> {
         let mut s = self.write_state()?;
         s.reply_sessions
@@ -381,6 +411,40 @@ impl PersistenceAdapter for MemoryPersistence {
         Ok(out)
     }
 
+    async fn claim_due_job(
+        &self,
+        room_id: &str,
+        plugin_id: &str,
+        job_id: &str,
+        expected_next_run_at: DateTime<Utc>,
+        new_next_run_at: Option<DateTime<Utc>>,
+    ) -> Result<bool> {
+        let mut s = self.write_state()?;
+        let key = (
+            room_id.to_string(),
+            plugin_id.to_string(),
+            job_id.to_string(),
+        );
+        let matches = s.jobs.get(&key).is_some_and(|job| {
+            !job.paused
+                && job.next_run_at.timestamp_millis() == expected_next_run_at.timestamp_millis()
+        });
+        if !matches {
+            return Ok(false);
+        }
+        match new_next_run_at {
+            Some(next) => {
+                if let Some(job) = s.jobs.get_mut(&key) {
+                    job.next_run_at = next;
+                }
+            }
+            None => {
+                s.jobs.remove(&key);
+            }
+        }
+        Ok(true)
+    }
+
     async fn update_job_next_run(
         &self,
         room_id: &str,
@@ -413,6 +477,8 @@ impl PersistenceAdapter for MemoryPersistence {
             .retain(|(r, _), sess| !(r == room_id && sess.plugin_id == plugin_id));
         s.jobs
             .retain(|(r, p, _), _| !(r == room_id && p == plugin_id));
+        s.handoffs
+            .retain(|_, h| !(h.room_id == room_id && h.plugin_id == plugin_id));
         Ok(())
     }
 
@@ -422,10 +488,37 @@ impl PersistenceAdapter for MemoryPersistence {
         Ok(())
     }
 
+    async fn get_secret_handoff(
+        &self,
+        code: &str,
+        user_id: &str,
+        adapter_instance_id: &str,
+        platform: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DmSecretHandoff>> {
+        let mut s = self.write_state()?;
+        let Some(existing) = s.handoffs.get(code).cloned() else {
+            return Ok(None);
+        };
+        if existing.expires_at <= now {
+            s.handoffs.remove(code);
+            return Ok(None);
+        }
+        if existing.user_id != user_id
+            || existing.adapter_instance_id != adapter_instance_id
+            || existing.platform != platform
+        {
+            return Ok(None);
+        }
+        Ok(Some(existing))
+    }
+
     async fn consume_secret_handoff(
         &self,
         code: &str,
         user_id: &str,
+        adapter_instance_id: &str,
+        platform: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<DmSecretHandoff>> {
         let mut s = self.write_state()?;
@@ -436,7 +529,10 @@ impl PersistenceAdapter for MemoryPersistence {
             s.handoffs.remove(code);
             return Ok(None);
         }
-        if existing.user_id != user_id {
+        if existing.user_id != user_id
+            || existing.adapter_instance_id != adapter_instance_id
+            || existing.platform != platform
+        {
             return Ok(None);
         }
         Ok(s.handoffs.remove(code))
@@ -450,7 +546,7 @@ impl PersistenceAdapter for MemoryPersistence {
 
     async fn recent_audit(&self, room_id: &str, limit: usize) -> Result<Vec<AuditEntry>> {
         let s = self.read_state()?;
-        let mut out: Vec<_> = s
+        let out: Vec<_> = s
             .audit
             .iter()
             .rev()
@@ -458,7 +554,31 @@ impl PersistenceAdapter for MemoryPersistence {
             .take(limit)
             .cloned()
             .collect();
-        out.truncate(limit);
         Ok(out)
+    }
+
+    async fn prune_expired(&self, now: DateTime<Utc>, max_audit_per_room: usize) -> Result<()> {
+        let mut s = self.write_state()?;
+        s.kv.retain(|_, (_, exp)| exp.is_none_or(|t| t > now));
+        s.reply_sessions.retain(|_, sess| sess.expires_at > now);
+        s.handoffs.retain(|_, h| h.expires_at > now);
+        if max_audit_per_room > 0 {
+            let mut per_room_seen: HashMap<String, usize> = HashMap::new();
+            let mut keep = vec![false; s.audit.len()];
+            for (idx, entry) in s.audit.iter().enumerate().rev() {
+                let count = per_room_seen.entry(entry.room_id.clone()).or_insert(0);
+                if *count < max_audit_per_room {
+                    *count += 1;
+                    keep[idx] = true;
+                }
+            }
+            let mut i = 0;
+            s.audit.retain(|_| {
+                let k = keep[i];
+                i += 1;
+                k
+            });
+        }
+        Ok(())
     }
 }

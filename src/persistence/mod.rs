@@ -13,7 +13,8 @@ mod tests {
 
     use crate::ports::PersistenceAdapter;
     use crate::types::{
-        AuditEntry, DmSecretHandoff, JobSchedule, ReplySession, RoomPluginState, ScheduledJob,
+        AuditEntry, DmSecretHandoff, JobSchedule, ReplySession, RoomKind, RoomPluginState,
+        ScheduledJob,
     };
 
     use super::{MemoryPersistence, SqlitePersistence};
@@ -23,13 +24,14 @@ mod tests {
             .timestamp_millis_opt(Utc::now().timestamp_millis())
             .unwrap();
 
-        // 1. Room settings & prefix
         assert_eq!(store.get_room_settings("room-a").await.unwrap().prefix, "!");
         store.set_room_prefix("room-a", "/").await.unwrap();
-        assert_eq!(store.get_room_settings("room-a").await.unwrap().prefix, "/");
+        store.set_room_kind("room-a", RoomKind::Dm).await.unwrap();
+        let settings = store.get_room_settings("room-a").await.unwrap();
+        assert_eq!(settings.prefix, "/");
+        assert_eq!(settings.room_kind, Some(RoomKind::Dm));
         assert_eq!(store.get_room_settings("room-b").await.unwrap().prefix, "!");
 
-        // 2. Room plugin state & ordering
         let p1 = RoomPluginState {
             room_id: "room-a".into(),
             plugin_id: "alpha".into(),
@@ -57,26 +59,23 @@ mod tests {
         let all = store.list_all_room_plugins().await.unwrap();
         assert_eq!(all.len(), 2);
 
-        // 3. Aliases
+        store.set_alias("room-a", "roll", "a_b:roll").await.unwrap();
+        store.set_alias("room-a", "spin", "axb:spin").await.unwrap();
         store
-            .set_alias("room-a", "roll", "alpha:roll")
-            .await
-            .unwrap();
-        store
-            .set_alias("room-a", "ping", "beta:ping")
-            .await
-            .unwrap();
-        assert_eq!(store.list_aliases("room-a").await.unwrap().len(), 2);
-        store
-            .delete_aliases_for_plugin("room-a", "alpha")
+            .delete_aliases_for_plugin("room-a", "a_b")
             .await
             .unwrap();
         assert_eq!(
             store.list_aliases("room-a").await.unwrap(),
-            vec![("ping".into(), "beta:ping".into())]
+            vec![("spin".into(), "axb:spin".into())]
+        );
+        store.set_alias("room-a", "roll", "a_b:roll").await.unwrap();
+        store.purge_plugin_data("room-a", "a_b").await.unwrap();
+        assert_eq!(
+            store.list_aliases("room-a").await.unwrap(),
+            vec![("spin".into(), "axb:spin".into())]
         );
 
-        // 4. Strict room + plugin isolation for config & KV
         store
             .set_config("room-a", "alpha", "greeting", json!("hello A"))
             .await
@@ -112,7 +111,6 @@ mod tests {
             Some(json!("beta A"))
         );
 
-        // 5. KV with TTL expiry
         store
             .kv_set("room-a", "alpha", "k:persist", json!({"n": 1}), None)
             .await
@@ -158,7 +156,6 @@ mod tests {
             Some(json!({"n": 99}))
         );
 
-        // 6. Quoted-reply sessions
         let session = ReplySession {
             message_id: "bot-msg-1".into(),
             room_id: "room-a".into(),
@@ -171,29 +168,33 @@ mod tests {
         store.bind_reply_session(&session).await.unwrap();
         assert_eq!(
             store
-                .get_reply_session("room-a", "bot-msg-1", now)
-                .await
-                .unwrap(),
-            Some(session.clone())
-        );
-        // Room isolation
-        assert_eq!(
-            store
-                .get_reply_session("room-b", "bot-msg-1", now)
+                .consume_reply_session("room-a", "bot-msg-1", "u2", now)
                 .await
                 .unwrap(),
             None
         );
-        // Expiry
         assert_eq!(
             store
-                .get_reply_session("room-a", "bot-msg-1", now + Duration::minutes(10))
+                .consume_reply_session("room-b", "bot-msg-1", "u1", now)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .consume_reply_session("room-a", "bot-msg-1", "u1", now)
+                .await
+                .unwrap(),
+            Some(session.clone())
+        );
+        assert_eq!(
+            store
+                .consume_reply_session("room-a", "bot-msg-1", "u1", now)
                 .await
                 .unwrap(),
             None
         );
 
-        // 7. Scheduled jobs (pause, due, update)
         let job = ScheduledJob {
             job_id: "job-1".into(),
             room_id: "room-a".into(),
@@ -210,27 +211,24 @@ mod tests {
         store.upsert_job(&job).await.unwrap();
         assert_eq!(store.due_jobs(now).await.unwrap().len(), 1);
 
-        store
-            .set_jobs_paused("room-a", "alpha", true)
-            .await
-            .unwrap();
-        assert_eq!(store.due_jobs(now).await.unwrap().len(), 0);
-
-        store
-            .set_jobs_paused("room-a", "alpha", false)
-            .await
-            .unwrap();
         let next = now + Duration::hours(1);
-        store
-            .update_job_next_run("room-a", "alpha", "job-1", next)
-            .await
-            .unwrap();
+        assert!(
+            store
+                .claim_due_job("room-a", "alpha", "job-1", job.next_run_at, Some(next))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .claim_due_job("room-a", "alpha", "job-1", job.next_run_at, Some(next))
+                .await
+                .unwrap()
+        );
         assert_eq!(store.due_jobs(now).await.unwrap().len(), 0);
         assert_eq!(store.due_jobs(next).await.unwrap().len(), 1);
 
-        // 8. DM secret handoff (wrong user doesn't consume; right user consumes once)
         let handoff = DmSecretHandoff {
-            code: "ABCD1234".into(),
+            code: "ABCD1234EFGH5678".into(),
             room_id: "room-a".into(),
             plugin_id: "alpha".into(),
             config_key: "api_key".into(),
@@ -242,28 +240,53 @@ mod tests {
         store.create_secret_handoff(&handoff).await.unwrap();
         assert_eq!(
             store
-                .consume_secret_handoff("ABCD1234", "other-user", now)
+                .consume_secret_handoff("ABCD1234EFGH5678", "other-user", "wa-1", "whatsapp", now)
                 .await
                 .unwrap(),
             None
         );
         assert_eq!(
             store
-                .consume_secret_handoff("ABCD1234", "admin-1", now)
+                .consume_secret_handoff("ABCD1234EFGH5678", "admin-1", "wa-2", "whatsapp", now)
                 .await
                 .unwrap(),
-            Some(handoff)
+            None
         );
-        // Single-use: second consumption fails.
         assert_eq!(
             store
-                .consume_secret_handoff("ABCD1234", "admin-1", now)
+                .consume_secret_handoff("ABCD1234EFGH5678", "admin-1", "wa-1", "discord", now)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .get_secret_handoff("ABCD1234EFGH5678", "admin-1", "wa-1", "whatsapp", now)
+                .await
+                .unwrap(),
+            Some(handoff.clone())
+        );
+        assert_eq!(
+            store
+                .consume_secret_handoff("ABCD1234EFGH5678", "admin-1", "wa-1", "whatsapp", now)
+                .await
+                .unwrap(),
+            Some(handoff.clone())
+        );
+        assert_eq!(
+            store
+                .consume_secret_handoff("ABCD1234EFGH5678", "admin-1", "wa-1", "whatsapp", now)
                 .await
                 .unwrap(),
             None
         );
 
-        // 9. Purge plugin data in room-a only; room-b remains intact
+        let purge_handoff = DmSecretHandoff {
+            code: "PURGE999900001111".into(),
+            ..handoff
+        };
+        store.create_secret_handoff(&purge_handoff).await.unwrap();
+
         store.purge_plugin_data("room-a", "alpha").await.unwrap();
         assert!(
             store
@@ -281,7 +304,13 @@ mod tests {
         );
         assert_eq!(store.kv_count("room-a", "alpha", now).await.unwrap(), 0);
         assert!(store.list_jobs("room-a", "alpha").await.unwrap().is_empty());
-        // room-b untouched!
+        assert!(
+            store
+                .get_secret_handoff("PURGE999900001111", "admin-1", "wa-1", "whatsapp", now)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             store
                 .get_config("room-b", "alpha", "greeting")
@@ -290,21 +319,27 @@ mod tests {
             Some(json!("hello B"))
         );
 
-        // 10. Audit log
+        for i in 0..5 {
+            store
+                .append_audit(&AuditEntry {
+                    room_id: "room-a".into(),
+                    plugin_id: Some("alpha".into()),
+                    level: "warn".into(),
+                    event: format!("ev-{i}"),
+                    detail: "test".into(),
+                    created_at: now + Duration::seconds(i),
+                })
+                .await
+                .unwrap();
+        }
         store
-            .append_audit(&AuditEntry {
-                room_id: "room-a".into(),
-                plugin_id: Some("alpha".into()),
-                level: "warn".into(),
-                event: "circuit_breaker".into(),
-                detail: "paused after 5 failures".into(),
-                created_at: now,
-            })
+            .prune_expired(now + Duration::hours(2), 2)
             .await
             .unwrap();
         let audit = store.recent_audit("room-a", 10).await.unwrap();
-        assert_eq!(audit.len(), 1);
-        assert_eq!(audit[0].event, "circuit_breaker");
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[0].event, "ev-4");
+        assert_eq!(audit[1].event, "ev-3");
     }
 
     #[tokio::test]
@@ -322,8 +357,11 @@ mod tests {
             let store = SqlitePersistence::open(&db_path).unwrap();
             run_shared_persistence_suite(&store).await;
 
-            // Leave state behind to verify durability across restart.
             store.set_room_prefix("room-restart", "?").await.unwrap();
+            store
+                .set_room_kind("room-restart", RoomKind::Dm)
+                .await
+                .unwrap();
             store
                 .set_config("room-restart", "poll", "default_mins", json!(15))
                 .await
@@ -349,16 +387,10 @@ mod tests {
                 .unwrap();
         }
 
-        // Reopen DB from disk (simulates process restart).
         let reopened = SqlitePersistence::open(&db_path).unwrap();
-        assert_eq!(
-            reopened
-                .get_room_settings("room-restart")
-                .await
-                .unwrap()
-                .prefix,
-            "?"
-        );
+        let rs = reopened.get_room_settings("room-restart").await.unwrap();
+        assert_eq!(rs.prefix, "?");
+        assert_eq!(rs.room_kind, Some(RoomKind::Dm));
         assert_eq!(
             reopened
                 .get_config("room-restart", "poll", "default_mins")

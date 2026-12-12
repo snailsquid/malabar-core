@@ -693,7 +693,13 @@ async fn cmd_secret(
 
     let Some(handoff) = engine
         .persistence()
-        .consume_secret_handoff(&code, &msg.sender.user_id, Utc::now())
+        .consume_secret_handoff(
+            &code,
+            &msg.sender.user_id,
+            &event.room.adapter_instance_id,
+            &event.room.platform,
+            Utc::now(),
+        )
         .await?
     else {
         return Ok(

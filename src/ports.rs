@@ -6,11 +6,11 @@ use serde_json::Value;
 
 use crate::types::{
     ActionReceipt, AuditEntry, DmSecretHandoff, LoadedPlugin, PlatformAction, PlatformCapability,
-    PluginListing, ReplySession, RoomPluginState, RoomSettings, SandboxLimits, ScheduledJob,
+    PluginListing, ReplySession, RoomKind, RoomPluginState, RoomSettings, SandboxLimits,
+    ScheduledJob,
 };
 use crate::{CoreError, Result};
 
-/// Port 1: Messaging platform bridge (WhatsApp, Discord, Telegram, CLI simulator).
 #[async_trait]
 pub trait PlatformAdapter: Send + Sync {
     fn instance_id(&self) -> &str;
@@ -19,7 +19,6 @@ pub trait PlatformAdapter: Send + Sync {
     async fn execute(&self, action: PlatformAction) -> Result<ActionReceipt>;
 }
 
-/// Port 2: Plugin registry / source adapter (GitHub PR index, local dev, custom Git, pre-bundled).
 #[async_trait]
 pub trait RegistryAdapter: Send + Sync {
     async fn list(&self, query: Option<&str>) -> Result<Vec<PluginListing>>;
@@ -36,14 +35,12 @@ pub trait RegistryAdapter: Send + Sync {
     }
 }
 
-/// Port 3: Strictly room-isolated persistence & scheduler storage.
 #[async_trait]
 pub trait PersistenceAdapter: Send + Sync {
-    // --- Room settings ---
     async fn get_room_settings(&self, room_id: &str) -> Result<RoomSettings>;
     async fn set_room_prefix(&self, room_id: &str, prefix: &str) -> Result<()>;
+    async fn set_room_kind(&self, room_id: &str, kind: RoomKind) -> Result<()>;
 
-    // --- Enabled plugins per room ---
     async fn get_room_plugin(
         &self,
         room_id: &str,
@@ -54,13 +51,11 @@ pub trait PersistenceAdapter: Send + Sync {
     async fn upsert_room_plugin(&self, state: &RoomPluginState) -> Result<()>;
     async fn delete_room_plugin(&self, room_id: &str, plugin_id: &str) -> Result<()>;
 
-    // --- Room command aliases (bare_cmd -> "plugin:cmd") ---
     async fn list_aliases(&self, room_id: &str) -> Result<Vec<(String, String)>>;
     async fn set_alias(&self, room_id: &str, bare_cmd: &str, target: &str) -> Result<()>;
     async fn delete_alias(&self, room_id: &str, bare_cmd: &str) -> Result<()>;
     async fn delete_aliases_for_plugin(&self, room_id: &str, plugin_id: &str) -> Result<()>;
 
-    // --- Primitive A: Room Config (scoped to (plugin_id, room_id)) ---
     async fn get_config(&self, room_id: &str, plugin_id: &str, key: &str) -> Result<Option<Value>>;
     async fn get_all_config(&self, room_id: &str, plugin_id: &str) -> Result<Vec<(String, Value)>>;
     async fn set_config(
@@ -72,7 +67,6 @@ pub trait PersistenceAdapter: Send + Sync {
     ) -> Result<()>;
     async fn delete_config(&self, room_id: &str, plugin_id: &str, key: &str) -> Result<()>;
 
-    // --- Primitive B: Room KV/JSON Store with optional TTL ---
     async fn kv_get(
         &self,
         room_id: &str,
@@ -98,7 +92,6 @@ pub trait PersistenceAdapter: Send + Sync {
     ) -> Result<Vec<String>>;
     async fn kv_count(&self, room_id: &str, plugin_id: &str, now: DateTime<Utc>) -> Result<usize>;
 
-    // --- Core auto-bound quoted-reply sessions ---
     async fn bind_reply_session(&self, session: &ReplySession) -> Result<()>;
     async fn get_reply_session(
         &self,
@@ -106,14 +99,28 @@ pub trait PersistenceAdapter: Send + Sync {
         message_id: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<ReplySession>>;
+    async fn consume_reply_session(
+        &self,
+        room_id: &str,
+        message_id: &str,
+        user_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ReplySession>>;
     async fn delete_reply_session(&self, room_id: &str, message_id: &str) -> Result<()>;
 
-    // --- Primitive C: Persisted Scheduler ---
     async fn upsert_job(&self, job: &ScheduledJob) -> Result<()>;
     async fn list_jobs(&self, room_id: &str, plugin_id: &str) -> Result<Vec<ScheduledJob>>;
     async fn delete_job(&self, room_id: &str, plugin_id: &str, job_id: &str) -> Result<bool>;
     async fn set_jobs_paused(&self, room_id: &str, plugin_id: &str, paused: bool) -> Result<()>;
     async fn due_jobs(&self, now: DateTime<Utc>) -> Result<Vec<ScheduledJob>>;
+    async fn claim_due_job(
+        &self,
+        room_id: &str,
+        plugin_id: &str,
+        job_id: &str,
+        expected_next_run_at: DateTime<Utc>,
+        new_next_run_at: Option<DateTime<Utc>>,
+    ) -> Result<bool>;
     async fn update_job_next_run(
         &self,
         room_id: &str,
@@ -122,24 +129,32 @@ pub trait PersistenceAdapter: Send + Sync {
         next_run_at: DateTime<Utc>,
     ) -> Result<()>;
 
-    // --- Purge all room-scoped data for a plugin ---
     async fn purge_plugin_data(&self, room_id: &str, plugin_id: &str) -> Result<()>;
 
-    // --- DM secret config handoffs ---
     async fn create_secret_handoff(&self, handoff: &DmSecretHandoff) -> Result<()>;
+    async fn get_secret_handoff(
+        &self,
+        code: &str,
+        user_id: &str,
+        adapter_instance_id: &str,
+        platform: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DmSecretHandoff>>;
     async fn consume_secret_handoff(
         &self,
         code: &str,
         user_id: &str,
+        adapter_instance_id: &str,
+        platform: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<DmSecretHandoff>>;
 
-    // --- Moderation / error audit trail ---
     async fn append_audit(&self, entry: &AuditEntry) -> Result<()>;
     async fn recent_audit(&self, room_id: &str, limit: usize) -> Result<Vec<AuditEntry>>;
+
+    async fn prune_expired(&self, now: DateTime<Utc>, max_audit_per_room: usize) -> Result<()>;
 }
 
-/// Port 4: Policy / quota boundary (allow-all for self-hosted, SaaS plugs in limits).
 #[async_trait]
 pub trait PolicyAdapter: Send + Sync {
     async fn allow_enable_plugin(
@@ -187,7 +202,6 @@ pub trait PolicyAdapter: Send + Sync {
     }
 }
 
-/// Default open-source self-hosted policy: allow everything with default sandbox guardrails.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AllowAllPolicy;
 

@@ -3,21 +3,24 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use semver::Version;
 use serde_json::Value;
 
 use crate::ports::PersistenceAdapter;
 use crate::types::{
-    AuditEntry, DmSecretHandoff, JobSchedule, ReplySession, RoomPluginState, RoomSettings,
-    ScheduledJob,
+    AuditEntry, DmSecretHandoff, JobSchedule, ReplySession, RoomKind, RoomPluginState,
+    RoomSettings, ScheduledJob,
 };
 use crate::{CoreError, Result};
 
+const SCHEMA_VERSION: i64 = 2;
+
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS room_settings (
-    room_id TEXT PRIMARY KEY,
-    prefix  TEXT NOT NULL
+    room_id   TEXT PRIMARY KEY,
+    prefix    TEXT NOT NULL,
+    room_kind TEXT
 );
 
 CREATE TABLE IF NOT EXISTS room_plugins (
@@ -66,6 +69,7 @@ CREATE TABLE IF NOT EXISTS reply_sessions (
     PRIMARY KEY (room_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_reply_sessions_plugin ON reply_sessions (room_id, plugin_id);
+CREATE INDEX IF NOT EXISTS idx_reply_sessions_expiry ON reply_sessions (expires_at_ms);
 
 CREATE TABLE IF NOT EXISTS scheduled_jobs (
     room_id       TEXT NOT NULL,
@@ -90,6 +94,8 @@ CREATE TABLE IF NOT EXISTS secret_handoffs (
     platform            TEXT NOT NULL,
     expires_at_ms       INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_secret_handoffs_room_plugin ON secret_handoffs (room_id, plugin_id);
+CREATE INDEX IF NOT EXISTS idx_secret_handoffs_expiry ON secret_handoffs (expires_at_ms);
 
 CREATE TABLE IF NOT EXISTS audit_log (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -103,7 +109,6 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_audit_log_room ON audit_log (room_id, id DESC);
 "#;
 
-/// SQLite-backed `PersistenceAdapter` using bundled `rusqlite` in WAL mode.
 #[derive(Clone)]
 pub struct SqlitePersistence {
     conn: Arc<Mutex<Connection>>,
@@ -116,13 +121,17 @@ impl std::fmt::Debug for SqlitePersistence {
 }
 
 impl SqlitePersistence {
-    /// Open or create a SQLite database at `path` in WAL mode and initialize schema.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let conn = Connection::open(path).map_err(db_err)?;
+        let path_ref = path.as_ref();
+        let conn = Connection::open(path_ref).map_err(db_err)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path_ref, std::fs::Permissions::from_mode(0o600));
+        }
         Self::init(conn)
     }
 
-    /// Open an in-memory SQLite database (useful for tests).
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().map_err(db_err)?;
         Self::init(conn)
@@ -137,6 +146,24 @@ impl SqlitePersistence {
         )
         .map_err(db_err)?;
         conn.execute_batch(SCHEMA_SQL).map_err(db_err)?;
+        let current_version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(db_err)?;
+        if current_version < SCHEMA_VERSION {
+            let has_room_kind: bool = conn
+                .prepare("PRAGMA table_info(room_settings)")
+                .map_err(db_err)?
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(db_err)?
+                .filter_map(std::result::Result::ok)
+                .any(|col| col == "room_kind");
+            if !has_room_kind {
+                conn.execute("ALTER TABLE room_settings ADD COLUMN room_kind TEXT", [])
+                    .map_err(db_err)?;
+            }
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(db_err)?;
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -181,6 +208,21 @@ fn parse_json(raw: &str) -> Result<Value> {
 fn to_json(val: &Value) -> Result<String> {
     serde_json::to_string(val)
         .map_err(|e| CoreError::Persistence(format!("failed to serialize JSON: {e}")))
+}
+
+fn encode_room_kind(kind: RoomKind) -> &'static str {
+    match kind {
+        RoomKind::Group => "group",
+        RoomKind::Dm => "dm",
+    }
+}
+
+fn decode_room_kind(raw: &str) -> Option<RoomKind> {
+    match raw {
+        "group" => Some(RoomKind::Group),
+        "dm" => Some(RoomKind::Dm),
+        _ => None,
+    }
 }
 
 fn row_to_plugin_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoomPluginState> {
@@ -252,16 +294,19 @@ impl PersistenceAdapter for SqlitePersistence {
     async fn get_room_settings(&self, room_id: &str) -> Result<RoomSettings> {
         let room_id = room_id.to_string();
         self.run(move |conn| {
-            let prefix: Option<String> = conn
+            let row: Option<(String, Option<String>)> = conn
                 .query_row(
-                    "SELECT prefix FROM room_settings WHERE room_id = ?1",
+                    "SELECT prefix, room_kind FROM room_settings WHERE room_id = ?1",
                     params![room_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .map_err(db_err)?;
-            Ok(match prefix {
-                Some(prefix) => RoomSettings { prefix },
+            Ok(match row {
+                Some((prefix, kind_raw)) => RoomSettings {
+                    prefix,
+                    room_kind: kind_raw.as_deref().and_then(decode_room_kind),
+                },
                 None => RoomSettings::default(),
             })
         })
@@ -276,6 +321,22 @@ impl PersistenceAdapter for SqlitePersistence {
                 "INSERT INTO room_settings (room_id, prefix) VALUES (?1, ?2)
                  ON CONFLICT(room_id) DO UPDATE SET prefix = excluded.prefix",
                 params![room_id, prefix],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn set_room_kind(&self, room_id: &str, kind: RoomKind) -> Result<()> {
+        let room_id = room_id.to_string();
+        let kind_str = encode_room_kind(kind).to_string();
+        let default_prefix = RoomSettings::default().prefix;
+        self.run(move |conn| {
+            conn.execute(
+                "INSERT INTO room_settings (room_id, prefix, room_kind) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(room_id) DO UPDATE SET room_kind = excluded.room_kind",
+                params![room_id, default_prefix, kind_str],
             )
             .map_err(db_err)?;
             Ok(())
@@ -431,11 +492,12 @@ impl PersistenceAdapter for SqlitePersistence {
 
     async fn delete_aliases_for_plugin(&self, room_id: &str, plugin_id: &str) -> Result<()> {
         let room_id = room_id.to_string();
-        let like_pattern = format!("{plugin_id}:%");
+        let prefix = format!("{plugin_id}:");
         self.run(move |conn| {
             conn.execute(
-                "DELETE FROM room_aliases WHERE room_id = ?1 AND target LIKE ?2",
-                params![room_id, like_pattern],
+                "DELETE FROM room_aliases
+                 WHERE room_id = ?1 AND substr(target, 1, length(?2)) = ?2",
+                params![room_id, prefix],
             )
             .map_err(db_err)?;
             Ok(())
@@ -747,6 +809,77 @@ impl PersistenceAdapter for SqlitePersistence {
         .await
     }
 
+    async fn consume_reply_session(
+        &self,
+        room_id: &str,
+        message_id: &str,
+        user_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ReplySession>> {
+        let room_id = room_id.to_string();
+        let message_id = message_id.to_string();
+        let user_id = user_id.to_string();
+        let now_ms = dt_to_ms(now);
+        self.run(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let row = tx
+                .query_row(
+                    "SELECT room_id, message_id, plugin_id, session_id, only_user_id, single_use, expires_at_ms
+                     FROM reply_sessions WHERE room_id = ?1 AND message_id = ?2",
+                    params![room_id, message_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, i64>(5)? != 0,
+                            r.get::<_, i64>(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(db_err)?;
+
+            let result = match row {
+                None => None,
+                Some((r_id, m_id, _, _, _, _, exp_ms)) if exp_ms <= now_ms => {
+                    tx.execute(
+                        "DELETE FROM reply_sessions WHERE room_id = ?1 AND message_id = ?2",
+                        params![r_id, m_id],
+                    )
+                    .map_err(db_err)?;
+                    None
+                }
+                Some((_, _, _, _, Some(ref only_u), _, _)) if only_u != &user_id => None,
+                Some((r_id, m_id, plugin_id, session_id, only_user_id, single_use, exp_ms)) => {
+                    if single_use {
+                        tx.execute(
+                            "DELETE FROM reply_sessions WHERE room_id = ?1 AND message_id = ?2",
+                            params![r_id, m_id],
+                        )
+                        .map_err(db_err)?;
+                    }
+                    Some(ReplySession {
+                        message_id: m_id,
+                        room_id: r_id,
+                        plugin_id,
+                        session_id,
+                        only_user_id,
+                        single_use,
+                        expires_at: ms_to_dt(exp_ms)?,
+                    })
+                }
+            };
+            tx.commit().map_err(db_err)?;
+            Ok(result)
+        })
+        .await
+    }
+
     async fn delete_reply_session(&self, room_id: &str, message_id: &str) -> Result<()> {
         let room_id = room_id.to_string();
         let message_id = message_id.to_string();
@@ -863,6 +996,43 @@ impl PersistenceAdapter for SqlitePersistence {
         .await
     }
 
+    async fn claim_due_job(
+        &self,
+        room_id: &str,
+        plugin_id: &str,
+        job_id: &str,
+        expected_next_run_at: DateTime<Utc>,
+        new_next_run_at: Option<DateTime<Utc>>,
+    ) -> Result<bool> {
+        let room_id = room_id.to_string();
+        let plugin_id = plugin_id.to_string();
+        let job_id = job_id.to_string();
+        let expected_ms = dt_to_ms(expected_next_run_at);
+        let new_ms = new_next_run_at.map(dt_to_ms);
+        self.run(move |conn| {
+            let rows = match new_ms {
+                Some(next_ms) => conn
+                    .execute(
+                        "UPDATE scheduled_jobs SET next_run_at_ms = ?1
+                         WHERE room_id = ?2 AND plugin_id = ?3 AND job_id = ?4
+                           AND paused = 0 AND next_run_at_ms = ?5",
+                        params![next_ms, room_id, plugin_id, job_id, expected_ms],
+                    )
+                    .map_err(db_err)?,
+                None => conn
+                    .execute(
+                        "DELETE FROM scheduled_jobs
+                         WHERE room_id = ?1 AND plugin_id = ?2 AND job_id = ?3
+                           AND paused = 0 AND next_run_at_ms = ?4",
+                        params![room_id, plugin_id, job_id, expected_ms],
+                    )
+                    .map_err(db_err)?,
+            };
+            Ok(rows > 0)
+        })
+        .await
+    }
+
     async fn update_job_next_run(
         &self,
         room_id: &str,
@@ -889,17 +1059,20 @@ impl PersistenceAdapter for SqlitePersistence {
     async fn purge_plugin_data(&self, room_id: &str, plugin_id: &str) -> Result<()> {
         let room_id = room_id.to_string();
         let plugin_id = plugin_id.to_string();
-        let like_pattern = format!("{plugin_id}:%");
+        let prefix = format!("{plugin_id}:");
         self.run(move |conn| {
-            let tx = conn.transaction().map_err(db_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
             tx.execute(
                 "DELETE FROM room_plugins WHERE room_id = ?1 AND plugin_id = ?2",
                 params![room_id, plugin_id],
             )
             .map_err(db_err)?;
             tx.execute(
-                "DELETE FROM room_aliases WHERE room_id = ?1 AND target LIKE ?2",
-                params![room_id, like_pattern],
+                "DELETE FROM room_aliases
+                 WHERE room_id = ?1 AND substr(target, 1, length(?2)) = ?2",
+                params![room_id, prefix],
             )
             .map_err(db_err)?;
             tx.execute(
@@ -919,6 +1092,11 @@ impl PersistenceAdapter for SqlitePersistence {
             .map_err(db_err)?;
             tx.execute(
                 "DELETE FROM scheduled_jobs WHERE room_id = ?1 AND plugin_id = ?2",
+                params![room_id, plugin_id],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "DELETE FROM secret_handoffs WHERE room_id = ?1 AND plugin_id = ?2",
                 params![room_id, plugin_id],
             )
             .map_err(db_err)?;
@@ -960,17 +1138,94 @@ impl PersistenceAdapter for SqlitePersistence {
         .await
     }
 
-    async fn consume_secret_handoff(
+    async fn get_secret_handoff(
         &self,
         code: &str,
         user_id: &str,
+        adapter_instance_id: &str,
+        platform: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<DmSecretHandoff>> {
         let code = code.to_string();
         let user_id = user_id.to_string();
+        let adapter_instance_id = adapter_instance_id.to_string();
+        let platform = platform.to_string();
         let now_ms = dt_to_ms(now);
         self.run(move |conn| {
-            let tx = conn.transaction().map_err(db_err)?;
+            let row = conn
+                .query_row(
+                    "SELECT code, room_id, plugin_id, config_key, user_id, adapter_instance_id, platform, expires_at_ms
+                     FROM secret_handoffs WHERE code = ?1",
+                    params![code],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, i64>(7)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(db_err)?;
+
+            match row {
+                None => Ok(None),
+                Some((c, _, _, _, _, _, _, exp_ms)) if exp_ms <= now_ms => {
+                    conn.execute("DELETE FROM secret_handoffs WHERE code = ?1", params![c])
+                        .map_err(db_err)?;
+                    Ok(None)
+                }
+                Some((_, _, _, _, owner, inst, plat, _))
+                    if owner != user_id || inst != adapter_instance_id || plat != platform =>
+                {
+                    Ok(None)
+                }
+                Some((
+                    c,
+                    room_id,
+                    plugin_id,
+                    config_key,
+                    owner,
+                    inst,
+                    plat,
+                    exp_ms,
+                )) => Ok(Some(DmSecretHandoff {
+                    code: c,
+                    room_id,
+                    plugin_id,
+                    config_key,
+                    user_id: owner,
+                    adapter_instance_id: inst,
+                    platform: plat,
+                    expires_at: ms_to_dt(exp_ms)?,
+                })),
+            }
+        })
+        .await
+    }
+
+    async fn consume_secret_handoff(
+        &self,
+        code: &str,
+        user_id: &str,
+        adapter_instance_id: &str,
+        platform: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DmSecretHandoff>> {
+        let code = code.to_string();
+        let user_id = user_id.to_string();
+        let adapter_instance_id = adapter_instance_id.to_string();
+        let platform = platform.to_string();
+        let now_ms = dt_to_ms(now);
+        self.run(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
             let row = tx
                 .query_row(
                     "SELECT code, room_id, plugin_id, config_key, user_id, adapter_instance_id, platform, expires_at_ms
@@ -999,15 +1254,19 @@ impl PersistenceAdapter for SqlitePersistence {
                         .map_err(db_err)?;
                     None
                 }
-                Some((_, _, _, _, owner, _, _, _)) if owner != user_id => None,
+                Some((_, _, _, _, owner, inst, plat, _))
+                    if owner != user_id || inst != adapter_instance_id || plat != platform =>
+                {
+                    None
+                }
                 Some((
                     c,
                     room_id,
                     plugin_id,
                     config_key,
                     owner,
-                    adapter_instance_id,
-                    platform,
+                    inst,
+                    plat,
                     exp_ms,
                 )) => {
                     tx.execute("DELETE FROM secret_handoffs WHERE code = ?1", params![c])
@@ -1018,8 +1277,8 @@ impl PersistenceAdapter for SqlitePersistence {
                         plugin_id,
                         config_key,
                         user_id: owner,
-                        adapter_instance_id,
-                        platform,
+                        adapter_instance_id: inst,
+                        platform: plat,
                         expires_at: ms_to_dt(exp_ms)?,
                     })
                 }
@@ -1089,6 +1348,47 @@ impl PersistenceAdapter for SqlitePersistence {
                 });
             }
             Ok(out)
+        })
+        .await
+    }
+
+    async fn prune_expired(&self, now: DateTime<Utc>, max_audit_per_room: usize) -> Result<()> {
+        let now_ms = dt_to_ms(now);
+        let max_audit = i64::try_from(max_audit_per_room).unwrap_or(i64::MAX);
+        self.run(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            tx.execute(
+                "DELETE FROM plugin_kv WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
+                params![now_ms],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "DELETE FROM reply_sessions WHERE expires_at_ms <= ?1",
+                params![now_ms],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "DELETE FROM secret_handoffs WHERE expires_at_ms <= ?1",
+                params![now_ms],
+            )
+            .map_err(db_err)?;
+            if max_audit > 0 {
+                tx.execute(
+                    "DELETE FROM audit_log
+                     WHERE id IN (
+                         SELECT id FROM (
+                             SELECT id, ROW_NUMBER() OVER (PARTITION BY room_id ORDER BY id DESC) AS rn
+                             FROM audit_log
+                         ) WHERE rn > ?1
+                     )",
+                    params![max_audit],
+                )
+                .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)?;
+            Ok(())
         })
         .await
     }
