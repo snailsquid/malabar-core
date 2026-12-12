@@ -1,19 +1,28 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
+use url::Url;
 
+use crate::http_guard::{
+    HttpGuard, HttpRequest, is_blocked_hostname, is_blocked_ip, validate_and_resolve_url,
+};
 use crate::ports::RegistryAdapter;
-use crate::types::{ConfigFieldType, LoadedPlugin, PluginListing, PluginManifest};
+use crate::types::{ConfigFieldType, LoadedPlugin, PluginListing, PluginManifest, SandboxLimits};
 use crate::{CoreError, Result};
 
-/// Validate that a Git commit reference is a strictly pinned 40-character lowercase hex SHA-1.
-/// Floating refs like `main`, `master`, `HEAD`, tags, or short hashes are rejected.
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+const MAX_ENTRY_JS_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_INDEX_JSON_BYTES: usize = 2 * 1024 * 1024;
+const GIT_TIMEOUT_SECS: u64 = 30;
+const CUSTOM_INSTALLS_FILE: &str = "custom_installs.json";
+
 pub fn is_valid_pinned_sha(sha: &str) -> bool {
     sha.len() == 40
         && sha
@@ -21,10 +30,11 @@ pub fn is_valid_pinned_sha(sha: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Validate a relative path inside a plugin or repo directory (no `..`, no root/prefix).
 pub fn validate_safe_relative_path(rel: &str) -> Result<PathBuf> {
-    if rel.trim().is_empty() {
-        return Err(CoreError::InvalidManifest("path must not be empty".into()));
+    if rel.trim().is_empty() || rel.contains('\\') || rel.contains('\0') {
+        return Err(CoreError::InvalidManifest(
+            "path must be a non-empty relative path".into(),
+        ));
     }
     let path = Path::new(rel);
     if path.is_absolute() {
@@ -52,7 +62,6 @@ pub fn validate_safe_relative_path(rel: &str) -> Result<PathBuf> {
     Ok(clean)
 }
 
-/// Parse and deeply validate a `plugin.json` manifest string.
 pub fn parse_and_validate_manifest(raw_json: &str) -> Result<PluginManifest> {
     let manifest: PluginManifest = serde_json::from_str(raw_json)
         .map_err(|e| CoreError::InvalidManifest(format!("JSON parse error: {e}")))?;
@@ -60,7 +69,6 @@ pub fn parse_and_validate_manifest(raw_json: &str) -> Result<PluginManifest> {
     Ok(manifest)
 }
 
-/// Perform full validation of a `PluginManifest`, including config schema defaults and entry path.
 pub fn validate_manifest(manifest: &PluginManifest) -> Result<()> {
     manifest.validate()?;
     validate_safe_relative_path(&manifest.entry)?;
@@ -73,6 +81,12 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<()> {
         {
             return Err(CoreError::InvalidManifest(format!(
                 "invalid config key '{}': use lowercase a-z, 0-9, _, -",
+                cfg.key
+            )));
+        }
+        if cfg.secret && cfg.default.is_some() {
+            return Err(CoreError::InvalidManifest(format!(
+                "secret config field '{}' must not specify a plaintext default",
                 cfg.key
             )));
         }
@@ -92,33 +106,141 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<()> {
     }
 
     for domain in &manifest.requires.http {
-        if domain.trim().is_empty() || domain.contains(char::is_whitespace) {
-            return Err(CoreError::InvalidManifest(format!(
-                "invalid http domain requirement '{domain}'"
-            )));
-        }
+        validate_http_domain_pattern(domain)?;
     }
 
     Ok(())
 }
 
-/// Load a plugin from a directory containing `plugin.json` and its entry JS file,
-/// enforcing canonical path containment inside `plugin_dir`.
+pub fn validate_http_domain_pattern(domain: &str) -> Result<()> {
+    let trimmed = domain.trim();
+    if trimmed == "*" {
+        return Ok(());
+    }
+    if trimmed.is_empty()
+        || trimmed.contains(char::is_whitespace)
+        || trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains(':')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+    {
+        return Err(CoreError::InvalidManifest(format!(
+            "invalid http domain requirement '{domain}'"
+        )));
+    }
+    let host_part = if let Some(rest) = trimmed.strip_prefix("*.") {
+        if rest.is_empty() || rest.contains('*') || !rest.contains('.') {
+            return Err(CoreError::InvalidManifest(format!(
+                "invalid wildcard http domain requirement '{domain}'"
+            )));
+        }
+        rest
+    } else if trimmed.contains('*') {
+        return Err(CoreError::InvalidManifest(format!(
+            "invalid wildcard http domain requirement '{domain}'"
+        )));
+    } else {
+        trimmed
+    };
+
+    let host_lc = host_part.trim_end_matches('.').to_ascii_lowercase();
+    if host_lc.is_empty() || is_blocked_hostname(&host_lc) {
+        return Err(CoreError::InvalidManifest(format!(
+            "blocked or empty http domain requirement '{domain}'"
+        )));
+    }
+    if let Ok(ip) = host_lc.parse::<std::net::IpAddr>()
+        && is_blocked_ip(ip)
+    {
+        return Err(CoreError::InvalidManifest(format!(
+            "blocked IP in http domain requirement '{domain}'"
+        )));
+    }
+    for label in host_lc.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err(CoreError::InvalidManifest(format!(
+                "invalid hostname label in http domain requirement '{domain}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn read_bounded_utf8(path: &Path, max_bytes: u64, label: &str) -> Result<String> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        CoreError::Registry(format!("failed to stat {label} '{}': {e}", path.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(CoreError::InvalidManifest(format!(
+            "{label} '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(CoreError::InvalidManifest(format!(
+            "{label} '{}' exceeds {max_bytes} byte limit ({} bytes)",
+            path.display(),
+            meta.len()
+        )));
+    }
+    std::fs::read_to_string(path).map_err(|e| {
+        CoreError::Registry(format!("failed to read {label} '{}': {e}", path.display()))
+    })
+}
+
 pub fn load_plugin_from_dir(
     plugin_dir: &Path,
     verified: bool,
     pinned_sha: Option<String>,
 ) -> Result<LoadedPlugin> {
+    load_plugin_from_dir_bounded(plugin_dir, plugin_dir, verified, pinned_sha)
+}
+
+pub fn load_plugin_from_dir_bounded(
+    boundary_root: &Path,
+    plugin_dir: &Path,
+    verified: bool,
+    pinned_sha: Option<String>,
+) -> Result<LoadedPlugin> {
+    let canonical_boundary = std::fs::canonicalize(boundary_root).map_err(|e| {
+        CoreError::Registry(format!(
+            "failed to access root directory '{}': {e}",
+            boundary_root.display()
+        ))
+    })?;
     let canonical_root = std::fs::canonicalize(plugin_dir).map_err(|e| {
         CoreError::Registry(format!(
             "failed to access plugin directory '{}': {e}",
             plugin_dir.display()
         ))
     })?;
+    if !canonical_root.starts_with(&canonical_boundary) {
+        return Err(CoreError::InvalidManifest(format!(
+            "plugin directory '{}' escapes checkout root",
+            plugin_dir.display()
+        )));
+    }
+
     let manifest_path = canonical_root.join("plugin.json");
-    let raw_manifest = std::fs::read_to_string(&manifest_path).map_err(|e| {
-        CoreError::Registry(format!("failed to read '{}': {e}", manifest_path.display()))
+    let canonical_manifest = std::fs::canonicalize(&manifest_path).map_err(|e| {
+        CoreError::Registry(format!(
+            "failed to resolve '{}': {e}",
+            manifest_path.display()
+        ))
     })?;
+    if !canonical_manifest.starts_with(&canonical_root) {
+        return Err(CoreError::InvalidManifest(
+            "plugin.json symlink escapes plugin directory".into(),
+        ));
+    }
+    let raw_manifest = read_bounded_utf8(&canonical_manifest, MAX_MANIFEST_BYTES, "plugin.json")?;
     let manifest = parse_and_validate_manifest(&raw_manifest)?;
 
     let rel_entry = validate_safe_relative_path(&manifest.entry)?;
@@ -136,13 +258,7 @@ pub fn load_plugin_from_dir(
         )));
     }
 
-    let source_js = std::fs::read_to_string(&canonical_entry).map_err(|e| {
-        CoreError::Registry(format!(
-            "failed to read entry JS '{}' for plugin '{}': {e}",
-            canonical_entry.display(),
-            manifest.id
-        ))
-    })?;
+    let source_js = read_bounded_utf8(&canonical_entry, MAX_ENTRY_JS_BYTES, "entry JS")?;
 
     Ok(LoadedPlugin {
         manifest,
@@ -166,11 +282,6 @@ fn matches_query(listing: &PluginListing, query: Option<&str>) -> bool {
             .any(|c| c.to_ascii_lowercase().contains(&q))
 }
 
-// ============================================================================
-// 1. Local Folder Registry (with live reload)
-// ============================================================================
-
-/// Scans a local folder where each immediate subdirectory holds a `plugin.json` + entry JS.
 pub struct LocalFolderRegistry {
     root_dir: PathBuf,
     source_label: String,
@@ -200,28 +311,41 @@ impl LocalFolderRegistry {
         self
     }
 
-    fn reload_sync(&self) -> Result<()> {
+    fn scan_dir(root_dir: &Path, verified: bool) -> Result<HashMap<String, LoadedPlugin>> {
         let mut loaded = HashMap::new();
-        if self.root_dir.exists() {
-            let entries = std::fs::read_dir(&self.root_dir).map_err(|e| {
-                CoreError::Registry(format!(
-                    "failed to read local plugins dir '{}': {e}",
-                    self.root_dir.display()
-                ))
-            })?;
-            for entry in entries {
-                let entry = entry.map_err(|e| CoreError::Registry(e.to_string()))?;
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
+        if !root_dir.exists() {
+            return Ok(loaded);
+        }
+        let entries = std::fs::read_dir(root_dir).map_err(|e| {
+            CoreError::Registry(format!(
+                "failed to read local plugins dir '{}': {e}",
+                root_dir.display()
+            ))
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|e| CoreError::Registry(e.to_string()))?;
+            let path = entry.path();
+            if !path.is_dir() || !path.join("plugin.json").exists() {
+                continue;
+            }
+            match load_plugin_from_dir_bounded(root_dir, &path, verified, None) {
+                Ok(plugin) => {
+                    loaded.insert(plugin.manifest.id.clone(), plugin);
                 }
-                if !path.join("plugin.json").exists() {
-                    continue;
+                Err(err) => {
+                    tracing::warn!(
+                        dir = %path.display(),
+                        error = %err,
+                        "skipping invalid local plugin directory"
+                    );
                 }
-                let plugin = load_plugin_from_dir(&path, self.verified, None)?;
-                loaded.insert(plugin.manifest.id.clone(), plugin);
             }
         }
+        Ok(loaded)
+    }
+
+    fn reload_sync(&self) -> Result<()> {
+        let loaded = Self::scan_dir(&self.root_dir, self.verified)?;
         let mut guard = self
             .cache
             .write()
@@ -270,13 +394,19 @@ impl RegistryAdapter for LocalFolderRegistry {
     }
 
     async fn reload(&self) -> Result<()> {
-        self.reload_sync()
+        let root_dir = self.root_dir.clone();
+        let verified = self.verified;
+        let loaded = tokio::task::spawn_blocking(move || Self::scan_dir(&root_dir, verified))
+            .await
+            .map_err(|e| CoreError::Registry(format!("local reload join error: {e}")))??;
+        let mut guard = self
+            .cache
+            .write()
+            .map_err(|e| CoreError::Registry(format!("lock poisoned: {e}")))?;
+        *guard = loaded;
+        Ok(())
     }
 }
-
-// ============================================================================
-// 2. Pre-Bundled / Lazy-Load Registry
-// ============================================================================
 
 type LazySourceLoader = Arc<dyn Fn() -> Result<String> + Send + Sync>;
 
@@ -288,7 +418,6 @@ struct BundledEntry {
     loaded_js: RwLock<Option<String>>,
 }
 
-/// Pre-bundled plugins whose JS source is loaded lazily on first `load()` call.
 #[derive(Default)]
 pub struct PreBundledRegistry {
     entries: HashMap<String, BundledEntry>,
@@ -299,7 +428,6 @@ impl PreBundledRegistry {
         Self::default()
     }
 
-    /// Register a pre-bundled plugin with a lazy source loader.
     pub fn register_lazy<F>(
         &mut self,
         manifest: PluginManifest,
@@ -325,7 +453,6 @@ impl PreBundledRegistry {
         Ok(())
     }
 
-    /// Convenience helper for registering an inline plugin (e.g. `include_str!` or tests).
     pub fn register_inline(
         &mut self,
         manifest_json: &str,
@@ -398,10 +525,6 @@ impl RegistryAdapter for PreBundledRegistry {
     }
 }
 
-// ============================================================================
-// 3. GitHub Marketplace JSON Index & Custom Git Registry (strictly pinned SHAs)
-// ============================================================================
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarketplaceIndex {
     #[serde(default = "default_index_version")]
@@ -435,16 +558,26 @@ fn default_true() -> bool {
 }
 
 impl MarketplaceIndex {
-    /// Parse and validate a Marketplace JSON index, rejecting any entry without a 40-hex pinned SHA.
     pub fn parse_and_validate(raw_json: &str) -> Result<Self> {
+        Self::parse_and_validate_with_options(raw_json, false)
+    }
+
+    pub fn parse_and_validate_with_options(
+        raw_json: &str,
+        allow_local_file_urls: bool,
+    ) -> Result<Self> {
         let index: Self = serde_json::from_str(raw_json).map_err(|e| {
             CoreError::InvalidManifest(format!("invalid marketplace index JSON: {e}"))
         })?;
-        index.validate()?;
+        index.validate_with_options(allow_local_file_urls)?;
         Ok(index)
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_options(false)
+    }
+
+    pub fn validate_with_options(&self, allow_local_file_urls: bool) -> Result<()> {
         let mut seen = HashSet::new();
         for entry in &self.plugins {
             if entry.id.is_empty()
@@ -471,7 +604,7 @@ impl MarketplaceIndex {
                     entry.id, entry.pinned_sha
                 )));
             }
-            validate_git_repo_url(&entry.repo_url)?;
+            validate_git_repo_url_with_options(&entry.repo_url, allow_local_file_urls)?;
             if let Some(sub) = &entry.subdir {
                 validate_safe_relative_path(sub)?;
             }
@@ -480,24 +613,58 @@ impl MarketplaceIndex {
     }
 }
 
-/// Validate a Git repository URL before passing it to `git`.
 pub fn validate_git_repo_url(repo_url: &str) -> Result<()> {
+    validate_git_repo_url_with_options(repo_url, false)
+}
+
+pub fn validate_git_repo_url_with_options(
+    repo_url: &str,
+    allow_local_file_urls: bool,
+) -> Result<()> {
     let trimmed = repo_url.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains(char::is_whitespace) {
         return Err(CoreError::Registry(format!(
             "invalid git repo URL '{repo_url}'"
         )));
     }
-    let allowed = trimmed.starts_with("https://")
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("file://")
-        || trimmed.starts_with("git@");
-    if !allowed {
-        return Err(CoreError::Registry(format!(
-            "unsupported git repo URL scheme in '{repo_url}' (expected https://, git@, or file://)"
-        )));
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| CoreError::Registry(format!("invalid git repo URL '{repo_url}': {e}")))?;
+    match parsed.scheme() {
+        "https" => {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(CoreError::Registry(
+                    "git repo URLs with embedded credentials are not allowed".into(),
+                ));
+            }
+            let host = parsed
+                .host_str()
+                .ok_or_else(|| CoreError::Registry("git repo URL missing host".into()))?;
+            if is_blocked_hostname(host) {
+                return Err(CoreError::Registry(format!(
+                    "git repo host '{host}' is blocked by SSRF policy"
+                )));
+            }
+            if let Ok(ip) = host.parse::<std::net::IpAddr>()
+                && is_blocked_ip(ip)
+            {
+                return Err(CoreError::Registry(format!(
+                    "git repo IP '{ip}' is blocked by SSRF policy"
+                )));
+            }
+            Ok(())
+        }
+        "file" if allow_local_file_urls => Ok(()),
+        other => Err(CoreError::Registry(format!(
+            "unsupported git repo URL scheme '{other}' in '{repo_url}' (only https:// is allowed)"
+        ))),
     }
-    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedCustomInstall {
+    id: String,
+    repo_url: String,
+    pinned_sha: String,
 }
 
 #[derive(Debug, Clone)]
@@ -507,10 +674,10 @@ pub enum IndexSource {
     Inline(String),
 }
 
-/// Marketplace JSON Index + Custom Git registry backed by a local pinned-SHA checkout cache.
 pub struct MarketplaceRegistry {
     source: IndexSource,
     cache_dir: PathBuf,
+    allow_local_file_urls: bool,
     index: RwLock<HashMap<String, MarketplaceIndexEntry>>,
     custom_installed: RwLock<HashMap<String, LoadedPlugin>>,
 }
@@ -520,9 +687,107 @@ impl MarketplaceRegistry {
         Self {
             source,
             cache_dir: cache_dir.into(),
+            allow_local_file_urls: false,
             index: RwLock::new(HashMap::new()),
             custom_installed: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn with_allow_local_file_urls(mut self, allow: bool) -> Self {
+        self.allow_local_file_urls = allow;
+        self
+    }
+
+    fn custom_installs_path(&self) -> PathBuf {
+        self.cache_dir.join(CUSTOM_INSTALLS_FILE)
+    }
+
+    async fn hydrate_persisted_custom_installs(&self) -> Result<()> {
+        let path = self.custom_installs_path();
+        let records: Vec<PersistedCustomInstall> = tokio::task::spawn_blocking(move || {
+            if !path.exists() {
+                return Ok(Vec::new());
+            }
+            let raw = read_bounded_utf8(&path, MAX_MANIFEST_BYTES, "custom_installs.json")?;
+            serde_json::from_str(&raw).map_err(|e| {
+                CoreError::Registry(format!("failed to parse custom_installs.json: {e}"))
+            })
+        })
+        .await
+        .map_err(|e| CoreError::Registry(format!("custom installs read join error: {e}")))??;
+
+        for rec in records {
+            let already_loaded = self
+                .custom_installed
+                .read()
+                .map_err(|e| CoreError::Registry(format!("lock poisoned: {e}")))?
+                .contains_key(&rec.id);
+            if already_loaded {
+                continue;
+            }
+            let is_indexed = self
+                .index
+                .read()
+                .map_err(|e| CoreError::Registry(format!("lock poisoned: {e}")))?
+                .contains_key(&rec.id);
+            if is_indexed {
+                continue;
+            }
+            if let Ok(checkout_root) = self
+                .checkout_pinned_sha(&rec.repo_url, &rec.pinned_sha)
+                .await
+            {
+                let sha = rec.pinned_sha.clone();
+                let loaded = tokio::task::spawn_blocking(move || {
+                    load_plugin_from_dir_bounded(&checkout_root, &checkout_root, false, Some(sha))
+                })
+                .await
+                .map_err(|e| CoreError::Registry(format!("plugin load join error: {e}")))?;
+                if let Ok(plugin) = loaded
+                    && plugin.manifest.id == rec.id
+                {
+                    self.custom_installed
+                        .write()
+                        .map_err(|e| CoreError::Registry(format!("lock poisoned: {e}")))?
+                        .insert(plugin.manifest.id.clone(), plugin);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn persist_custom_install(
+        &self,
+        id: &str,
+        repo_url: &str,
+        pinned_sha: &str,
+    ) -> Result<()> {
+        let cache_dir = self.cache_dir.clone();
+        let path = self.custom_installs_path();
+        let new_rec = PersistedCustomInstall {
+            id: id.to_string(),
+            repo_url: repo_url.to_string(),
+            pinned_sha: pinned_sha.to_string(),
+        };
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&cache_dir)
+                .map_err(|e| CoreError::Registry(format!("create cache dir: {e}")))?;
+            let mut records: Vec<PersistedCustomInstall> = if path.exists() {
+                let raw = read_bounded_utf8(&path, MAX_MANIFEST_BYTES, "custom_installs.json")?;
+                serde_json::from_str(&raw).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            records.retain(|r| r.id != new_rec.id);
+            records.push(new_rec);
+            let encoded = serde_json::to_string_pretty(&records)
+                .map_err(|e| CoreError::Registry(format!("serialize custom installs: {e}")))?;
+            std::fs::write(&path, encoded)
+                .map_err(|e| CoreError::Registry(format!("write custom_installs.json: {e}")))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| CoreError::Registry(format!("persist custom install join error: {e}")))?
     }
 
     async fn fetch_index_json(&self) -> Result<String> {
@@ -531,41 +796,51 @@ impl MarketplaceRegistry {
             IndexSource::File(path) => {
                 let path = path.clone();
                 tokio::task::spawn_blocking(move || {
-                    std::fs::read_to_string(&path).map_err(|e| {
-                        CoreError::Registry(format!(
-                            "failed to read marketplace index '{}': {e}",
-                            path.display()
-                        ))
-                    })
+                    read_bounded_utf8(&path, MAX_INDEX_JSON_BYTES as u64, "marketplace index")
                 })
                 .await
                 .map_err(|e| CoreError::Registry(format!("index read join error: {e}")))?
             }
             IndexSource::Url(url) => {
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(10))
-                    .build()
-                    .map_err(|e| CoreError::Registry(format!("http client error: {e}")))?;
-                let resp = client
-                    .get(url)
-                    .send()
+                let limits = SandboxLimits {
+                    http_timeout_ms: 10_000,
+                    http_max_bytes: MAX_INDEX_JSON_BYTES,
+                    ..SandboxLimits::default()
+                };
+                let resp = HttpGuard::new()
+                    .execute(
+                        HttpRequest {
+                            method: "GET".into(),
+                            url: url.clone(),
+                            headers: HashMap::new(),
+                            body: None,
+                        },
+                        &["*".into()],
+                        true,
+                        limits,
+                    )
                     .await
                     .map_err(|e| CoreError::Registry(format!("fetch index '{url}': {e}")))?;
-                if !resp.status().is_success() {
+                if !(200..300).contains(&resp.status) {
                     return Err(CoreError::Registry(format!(
                         "marketplace index '{url}' returned HTTP {}",
-                        resp.status()
+                        resp.status
                     )));
                 }
-                resp.text()
-                    .await
-                    .map_err(|e| CoreError::Registry(format!("read index body: {e}")))
+                Ok(resp.body)
             }
         }
     }
 
     async fn checkout_pinned_sha(&self, repo_url: &str, pinned_sha: &str) -> Result<PathBuf> {
-        validate_git_repo_url(repo_url)?;
+        validate_git_repo_url_with_options(repo_url, self.allow_local_file_urls)?;
+        if repo_url.trim().starts_with("https://") {
+            validate_and_resolve_url(repo_url.trim(), &["*".into()], true)
+                .await
+                .map_err(|e| {
+                    CoreError::Registry(format!("git repo SSRF validation failed: {e}"))
+                })?;
+        }
         if !is_valid_pinned_sha(pinned_sha) {
             return Err(CoreError::InvalidManifest(format!(
                 "commit pin must be a 40-char lowercase hex SHA, got '{pinned_sha}'"
@@ -577,62 +852,143 @@ impl MarketplaceRegistry {
         hasher.update(b"@");
         hasher.update(pinned_sha.as_bytes());
         let cache_key = format!("{:x}", hasher.finalize());
-        let target_dir = self.cache_dir.join(&cache_key[..24]);
+        let target_dir = self.cache_dir.join(&cache_key);
 
-        if target_dir.exists() {
+        let target_check = target_dir.clone();
+        let already_exists = tokio::task::spawn_blocking(move || target_check.exists())
+            .await
+            .map_err(|e| CoreError::Registry(format!("cache stat join error: {e}")))?;
+        if already_exists {
             return Ok(target_dir);
         }
 
-        std::fs::create_dir_all(&self.cache_dir)
-            .map_err(|e| CoreError::Registry(format!("create cache dir: {e}")))?;
-
+        let cache_dir_clone = self.cache_dir.clone();
         let staging_dir = self.cache_dir.join(format!(
             "staging-{}-{}",
-            &cache_key[..12],
+            &cache_key[..16],
             uuid::Uuid::new_v4()
         ));
-        std::fs::create_dir_all(&staging_dir)
-            .map_err(|e| CoreError::Registry(format!("create staging dir: {e}")))?;
+        let staging_create = staging_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&cache_dir_clone)
+                .map_err(|e| CoreError::Registry(format!("create cache dir: {e}")))?;
+            std::fs::create_dir_all(&staging_create)
+                .map_err(|e| CoreError::Registry(format!("create staging dir: {e}")))?;
+            Ok::<(), CoreError>(())
+        })
+        .await
+        .map_err(|e| CoreError::Registry(format!("staging create join error: {e}")))??;
 
+        let allow_file = self.allow_local_file_urls;
         let checkout_res = async {
-            run_git(&staging_dir, &["init", "--quiet"]).await?;
-            run_git(&staging_dir, &["remote", "add", "origin", "--", repo_url]).await?;
+            run_git(&staging_dir, &["init", "--quiet"], allow_file).await?;
+            run_git(
+                &staging_dir,
+                &["remote", "add", "origin", "--", repo_url],
+                allow_file,
+            )
+            .await?;
             run_git(
                 &staging_dir,
                 &["fetch", "--quiet", "--depth", "1", "origin", pinned_sha],
+                allow_file,
             )
             .await?;
-            run_git(&staging_dir, &["checkout", "--quiet", "FETCH_HEAD"]).await?;
+            let fetched_sha =
+                run_git_stdout(&staging_dir, &["rev-parse", "FETCH_HEAD"], allow_file).await?;
+            if fetched_sha != pinned_sha {
+                return Err(CoreError::Registry(format!(
+                    "fetched commit '{fetched_sha}' does not match pinned SHA '{pinned_sha}'"
+                )));
+            }
+            run_git(
+                &staging_dir,
+                &["checkout", "--quiet", "FETCH_HEAD"],
+                allow_file,
+            )
+            .await?;
+            let head_sha = run_git_stdout(&staging_dir, &["rev-parse", "HEAD"], allow_file).await?;
+            if head_sha != pinned_sha {
+                return Err(CoreError::Registry(format!(
+                    "checked out HEAD '{head_sha}' does not match pinned SHA '{pinned_sha}'"
+                )));
+            }
             Ok::<(), CoreError>(())
         }
         .await;
 
         if let Err(err) = checkout_res {
-            let _ = std::fs::remove_dir_all(&staging_dir);
+            let cleanup = staging_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&cleanup)).await;
             return Err(err);
         }
 
-        // Rename atomically into cache; tolerate concurrent racer creating same target_dir.
-        if let Err(e) = std::fs::rename(&staging_dir, &target_dir) {
-            let _ = std::fs::remove_dir_all(&staging_dir);
-            if !target_dir.exists() {
-                return Err(CoreError::Registry(format!(
-                    "failed to finalize plugin cache checkout: {e}"
-                )));
+        let staging_mv = staging_dir.clone();
+        let target_mv = target_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = std::fs::rename(&staging_mv, &target_mv) {
+                let _ = std::fs::remove_dir_all(&staging_mv);
+                if !target_mv.exists() {
+                    return Err(CoreError::Registry(format!(
+                        "failed to finalize plugin cache checkout: {e}"
+                    )));
+                }
             }
-        }
+            Ok::<(), CoreError>(())
+        })
+        .await
+        .map_err(|e| CoreError::Registry(format!("finalize cache join error: {e}")))??;
+
         Ok(target_dir)
     }
 }
 
-async fn run_git(cwd: &Path, args: &[&str]) -> Result<()> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+async fn run_git(cwd: &Path, args: &[&str], allow_local_file_urls: bool) -> Result<()> {
+    let _ = run_git_stdout(cwd, args, allow_local_file_urls).await?;
+    Ok(())
+}
+
+async fn run_git_stdout(cwd: &Path, args: &[&str], allow_local_file_urls: bool) -> Result<String> {
+    let allowed_protocols = if allow_local_file_urls {
+        "https:file"
+    } else {
+        "https"
+    };
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "init.templateDir=",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.symlinks=false",
+        "-c",
+        "submodule.recurse=false",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "protocol.ext.allow=never",
+    ])
+    .args(args)
+    .current_dir(cwd)
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    .env("GIT_CONFIG_NOSYSTEM", "1")
+    .env("GIT_ALLOW_PROTOCOL", allowed_protocols)
+    .kill_on_drop(true);
+
+    let output = tokio::time::timeout(Duration::from_secs(GIT_TIMEOUT_SECS), cmd.output())
         .await
+        .map_err(|_| {
+            CoreError::Registry(format!(
+                "git {} timed out after {GIT_TIMEOUT_SECS}s",
+                args.first().copied().unwrap_or_default()
+            ))
+        })?
         .map_err(|e| CoreError::Registry(format!("failed to spawn git: {e}")))?;
+
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(CoreError::Registry(format!(
@@ -641,23 +997,27 @@ async fn run_git(cwd: &Path, args: &[&str]) -> Result<()> {
             stderr.trim()
         )));
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 #[async_trait]
 impl RegistryAdapter for MarketplaceRegistry {
     async fn reload(&self) -> Result<()> {
         let raw = self.fetch_index_json().await?;
-        let parsed = MarketplaceIndex::parse_and_validate(&raw)?;
+        let parsed =
+            MarketplaceIndex::parse_and_validate_with_options(&raw, self.allow_local_file_urls)?;
         let mut map = HashMap::new();
         for entry in parsed.plugins {
             map.insert(entry.id.clone(), entry);
         }
-        let mut guard = self
-            .index
-            .write()
-            .map_err(|e| CoreError::Registry(format!("lock poisoned: {e}")))?;
-        *guard = map;
+        {
+            let mut guard = self
+                .index
+                .write()
+                .map_err(|e| CoreError::Registry(format!("lock poisoned: {e}")))?;
+            *guard = map;
+        }
+        self.hydrate_persisted_custom_installs().await?;
         Ok(())
     }
 
@@ -668,7 +1028,7 @@ impl RegistryAdapter for MarketplaceRegistry {
             .map_err(|e| CoreError::Registry(format!("lock poisoned: {e}")))?
             .is_empty();
         if is_empty {
-            let _ = self.reload().await;
+            self.reload().await?;
         }
 
         let mut listings = Vec::new();
@@ -726,17 +1086,7 @@ impl RegistryAdapter for MarketplaceRegistry {
     }
 
     async fn load(&self, plugin_id: &str) -> Result<LoadedPlugin> {
-        {
-            let custom = self
-                .custom_installed
-                .read()
-                .map_err(|e| CoreError::Registry(format!("lock poisoned: {e}")))?;
-            if let Some(found) = custom.get(plugin_id) {
-                return Ok(found.clone());
-            }
-        }
-
-        let entry = {
+        let mut entry = {
             let guard = self
                 .index
                 .read()
@@ -744,42 +1094,96 @@ impl RegistryAdapter for MarketplaceRegistry {
             guard.get(plugin_id).cloned()
         };
 
-        let entry = match entry {
-            Some(e) => e,
-            None => {
+        if entry.is_none() {
+            let index_empty = self
+                .index
+                .read()
+                .map_err(|e| CoreError::Registry(format!("lock poisoned: {e}")))?
+                .is_empty();
+            if index_empty {
                 self.reload().await?;
-                let guard = self
+                entry = self
                     .index
                     .read()
-                    .map_err(|e| CoreError::Registry(format!("lock poisoned: {e}")))?;
-                guard
+                    .map_err(|e| CoreError::Registry(format!("lock poisoned: {e}")))?
                     .get(plugin_id)
-                    .cloned()
-                    .ok_or_else(|| CoreError::PluginNotFound(plugin_id.to_string()))?
+                    .cloned();
             }
-        };
-
-        let checkout_root = self
-            .checkout_pinned_sha(&entry.repo_url, &entry.pinned_sha)
-            .await?;
-        let plugin_dir = match &entry.subdir {
-            Some(sub) => checkout_root.join(validate_safe_relative_path(sub)?),
-            None => checkout_root,
-        };
-        let loaded =
-            load_plugin_from_dir(&plugin_dir, entry.verified, Some(entry.pinned_sha.clone()))?;
-        if loaded.manifest.id != entry.id {
-            return Err(CoreError::InvalidManifest(format!(
-                "manifest id '{}' does not match marketplace index id '{}'",
-                loaded.manifest.id, entry.id
-            )));
         }
-        Ok(loaded)
+
+        if let Some(entry) = entry {
+            let checkout_root = self
+                .checkout_pinned_sha(&entry.repo_url, &entry.pinned_sha)
+                .await?;
+            let plugin_dir = match &entry.subdir {
+                Some(sub) => checkout_root.join(validate_safe_relative_path(sub)?),
+                None => checkout_root.clone(),
+            };
+            let verified = entry.verified;
+            let pinned_sha = entry.pinned_sha.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                load_plugin_from_dir_bounded(
+                    &checkout_root,
+                    &plugin_dir,
+                    verified,
+                    Some(pinned_sha),
+                )
+            })
+            .await
+            .map_err(|e| CoreError::Registry(format!("plugin load join error: {e}")))??;
+            if loaded.manifest.id != entry.id {
+                return Err(CoreError::InvalidManifest(format!(
+                    "manifest id '{}' does not match marketplace index id '{}'",
+                    loaded.manifest.id, entry.id
+                )));
+            }
+            return Ok(loaded);
+        }
+
+        self.hydrate_persisted_custom_installs().await?;
+        let custom = self
+            .custom_installed
+            .read()
+            .map_err(|e| CoreError::Registry(format!("lock poisoned: {e}")))?;
+        custom
+            .get(plugin_id)
+            .cloned()
+            .ok_or_else(|| CoreError::PluginNotFound(plugin_id.to_string()))
     }
 
     async fn install_custom_git(&self, repo_url: &str, pinned_sha: &str) -> Result<LoadedPlugin> {
+        let index_empty = self
+            .index
+            .read()
+            .map_err(|e| CoreError::Registry(format!("lock poisoned: {e}")))?
+            .is_empty();
+        if index_empty {
+            let _ = self.reload().await;
+        }
+
         let checkout_root = self.checkout_pinned_sha(repo_url, pinned_sha).await?;
-        let loaded = load_plugin_from_dir(&checkout_root, false, Some(pinned_sha.to_string()))?;
+        let sha_owned = pinned_sha.to_string();
+        let loaded = tokio::task::spawn_blocking(move || {
+            load_plugin_from_dir_bounded(&checkout_root, &checkout_root, false, Some(sha_owned))
+        })
+        .await
+        .map_err(|e| CoreError::Registry(format!("plugin load join error: {e}")))??;
+
+        let collides_with_index = self
+            .index
+            .read()
+            .map_err(|e| CoreError::Registry(format!("lock poisoned: {e}")))?
+            .contains_key(&loaded.manifest.id);
+        if collides_with_index {
+            return Err(CoreError::Registry(format!(
+                "custom git plugin '{}' cannot shadow an existing marketplace index plugin",
+                loaded.manifest.id
+            )));
+        }
+
+        self.persist_custom_install(&loaded.manifest.id, repo_url, pinned_sha)
+            .await?;
+
         let mut guard = self
             .custom_installed
             .write()
@@ -789,11 +1193,6 @@ impl RegistryAdapter for MarketplaceRegistry {
     }
 }
 
-// ============================================================================
-// 4. Composite / Multi-Registry
-// ============================================================================
-
-/// Chains multiple `RegistryAdapter` sources in priority order (first match wins).
 #[derive(Default)]
 pub struct CompositeRegistry {
     registries: Vec<Arc<dyn RegistryAdapter>>,
@@ -888,8 +1287,37 @@ mod tests {
         .to_string()
     }
 
+    async fn init_test_git_repo(repo_dir: &Path, id: &str, js: &str) -> String {
+        std::fs::create_dir_all(repo_dir).unwrap();
+        std::fs::write(
+            repo_dir.join("plugin.json"),
+            sample_manifest_json(id, "index.js"),
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join("index.js"), js).unwrap();
+
+        run_git(repo_dir, &["init", "--quiet"], true).await.unwrap();
+        run_git(
+            repo_dir,
+            &["config", "user.email", "test@example.com"],
+            true,
+        )
+        .await
+        .unwrap();
+        run_git(repo_dir, &["config", "user.name", "Test"], true)
+            .await
+            .unwrap();
+        run_git(repo_dir, &["add", "."], true).await.unwrap();
+        run_git(repo_dir, &["commit", "-m", "initial", "--quiet"], true)
+            .await
+            .unwrap();
+        run_git_stdout(repo_dir, &["rev-parse", "HEAD"], true)
+            .await
+            .unwrap()
+    }
+
     #[test]
-    fn marketplace_rejects_floating_refs_and_short_shas() {
+    fn marketplace_rejects_floating_refs_short_shas_and_unsafe_git_urls() {
         let bad_main = json!({
             "version": 1,
             "plugins": [{
@@ -916,6 +1344,14 @@ mod tests {
         .to_string();
         assert!(MarketplaceIndex::parse_and_validate(&bad_short).is_err());
 
+        assert!(validate_git_repo_url("file:///tmp/repo").is_err());
+        assert!(validate_git_repo_url("http://github.com/a/b.git").is_err());
+        assert!(validate_git_repo_url("git@github.com:a/b.git").is_err());
+        assert!(validate_git_repo_url("https://127.0.0.1/a/b.git").is_err());
+        assert!(validate_git_repo_url("https://localhost/a/b.git").is_err());
+        assert!(validate_git_repo_url("https://github.com/example/poll.git").is_ok());
+        assert!(validate_git_repo_url_with_options("file:///tmp/repo", true).is_ok());
+
         let valid_sha = "a".repeat(40);
         let good = json!({
             "version": 1,
@@ -932,8 +1368,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_validates_config_defaults_and_entry_traversal() {
-        // Mismatched config default type (number for string field)
+    fn manifest_validates_config_defaults_http_domains_and_entry_traversal() {
         let bad_cfg = json!({
             "id": "cfgtest",
             "name": "CfgTest",
@@ -946,17 +1381,77 @@ mod tests {
         .to_string();
         assert!(parse_and_validate_manifest(&bad_cfg).is_err());
 
-        // Path traversal in entry
+        let bad_secret_default = json!({
+            "id": "secdef",
+            "name": "SecDef",
+            "version": "1.0.0",
+            "entry": "index.js",
+            "config": [
+                { "key": "token", "type": "string", "secret": true, "default": "nope" }
+            ]
+        })
+        .to_string();
+        assert!(parse_and_validate_manifest(&bad_secret_default).is_err());
+
+        for bad_domain in [
+            "https://api.example.com",
+            "api.example.com/path",
+            "api.example.com:8443",
+            "*.",
+            "localhost",
+            "127.0.0.1",
+        ] {
+            assert!(
+                validate_http_domain_pattern(bad_domain).is_err(),
+                "expected '{bad_domain}' to be rejected"
+            );
+        }
+        assert!(validate_http_domain_pattern("*").is_ok());
+        assert!(validate_http_domain_pattern("api.open-meteo.com").is_ok());
+        assert!(validate_http_domain_pattern("*.github.com").is_ok());
+
         let bad_entry = sample_manifest_json("escape", "../secret.js");
         assert!(parse_and_validate_manifest(&bad_entry).is_err());
 
-        // Valid manifest
         let ok = sample_manifest_json("greeter", "index.js");
         assert!(parse_and_validate_manifest(&ok).is_ok());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escapes_in_manifest_and_subdir_are_blocked() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        let checkout = tmp.path().join("checkout");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&checkout).unwrap();
+
+        std::fs::write(
+            outside.join("plugin.json"),
+            sample_manifest_json("escaped", "index.js"),
+        )
+        .unwrap();
+        std::fs::write(outside.join("index.js"), "export default {};").unwrap();
+
+        let p_manifest_escape = checkout.join("bad_manifest");
+        std::fs::create_dir_all(&p_manifest_escape).unwrap();
+        symlink(
+            outside.join("plugin.json"),
+            p_manifest_escape.join("plugin.json"),
+        )
+        .unwrap();
+        std::fs::write(p_manifest_escape.join("index.js"), "export default {};").unwrap();
+        assert!(load_plugin_from_dir(&p_manifest_escape, false, None).is_err());
+
+        let subdir_link = checkout.join("linked_subdir");
+        symlink(&outside, &subdir_link).unwrap();
+        assert!(load_plugin_from_dir_bounded(&checkout, &subdir_link, false, None).is_err());
+    }
+
     #[tokio::test]
-    async fn local_folder_registry_loads_and_reloads() {
+    async fn local_folder_registry_loads_reloads_and_isolates_invalid_plugins() {
         let dir = tempdir().unwrap();
         let p_dir = dir.path().join("greeter");
         std::fs::create_dir_all(&p_dir).unwrap();
@@ -967,6 +1462,10 @@ mod tests {
         .unwrap();
         std::fs::write(p_dir.join("index.js"), "export default { v: 1 };").unwrap();
 
+        let broken_dir = dir.path().join("broken");
+        std::fs::create_dir_all(&broken_dir).unwrap();
+        std::fs::write(broken_dir.join("plugin.json"), "{ invalid json").unwrap();
+
         let reg = LocalFolderRegistry::new(dir.path()).unwrap();
         assert_eq!(reg.list(None).await.unwrap().len(), 1);
         assert_eq!(
@@ -974,7 +1473,6 @@ mod tests {
             "export default { v: 1 };"
         );
 
-        // Update file on disk and reload
         std::fs::write(p_dir.join("index.js"), "export default { v: 2 };").unwrap();
         reg.reload().await.unwrap();
         assert_eq!(
@@ -997,12 +1495,10 @@ mod tests {
         })
         .unwrap();
 
-        // Listing should NOT invoke the lazy loader
         let list = reg.list(Some("util")).await.unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-        // First load invokes loader; second load uses cache
         let loaded1 = reg.load("lazy").await.unwrap();
         let loaded2 = reg.load("lazy").await.unwrap();
         assert_eq!(loaded1.source_js, loaded2.source_js);
@@ -1010,44 +1506,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn marketplace_registry_checks_out_pinned_sha_from_local_git_repo() {
+    async fn marketplace_registry_pins_sha_blocks_shadowing_and_persists_custom_installs() {
         let tmp = tempdir().unwrap();
-        let repo_dir = tmp.path().join("remote-repo");
+        let verified_repo = tmp.path().join("verified-repo");
+        let shadow_repo = tmp.path().join("shadow-repo");
+        let custom_repo = tmp.path().join("custom-repo");
         let cache_dir = tmp.path().join("cache");
-        std::fs::create_dir_all(&repo_dir).unwrap();
-        std::fs::write(
-            repo_dir.join("plugin.json"),
-            sample_manifest_json("gitplug", "index.js"),
-        )
-        .unwrap();
-        std::fs::write(repo_dir.join("index.js"), "// pinned v1").unwrap();
 
-        // Initialize a real git repo and commit
-        run_git(&repo_dir, &["init", "--quiet"]).await.unwrap();
-        run_git(&repo_dir, &["config", "user.email", "test@example.com"])
-            .await
-            .unwrap();
-        run_git(&repo_dir, &["config", "user.name", "Test"])
-            .await
-            .unwrap();
-        run_git(&repo_dir, &["add", "."]).await.unwrap();
-        run_git(&repo_dir, &["commit", "-m", "initial", "--quiet"])
-            .await
-            .unwrap();
+        let verified_sha = init_test_git_repo(&verified_repo, "gitplug", "// verified v1").await;
+        let shadow_sha = init_test_git_repo(&shadow_repo, "gitplug", "// evil shadow").await;
+        let custom_sha = init_test_git_repo(&custom_repo, "mycustom", "// custom v1").await;
 
-        let rev_out = Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(&repo_dir)
-            .output()
-            .await
-            .unwrap();
-        let sha = String::from_utf8(rev_out.stdout)
-            .unwrap()
-            .trim()
-            .to_string();
-        assert!(is_valid_pinned_sha(&sha));
-
-        let repo_url = format!("file://{}", repo_dir.display());
         let index_json = json!({
             "version": 1,
             "plugins": [{
@@ -1055,21 +1524,39 @@ mod tests {
                 "name": "Git Plug",
                 "version": "1.2.3",
                 "description": "Loaded from pinned git commit",
-                "repo_url": repo_url,
-                "pinned_sha": sha,
+                "repo_url": format!("file://{}", verified_repo.display()),
+                "pinned_sha": verified_sha,
                 "verified": true
             }]
         })
         .to_string();
 
-        let reg = MarketplaceRegistry::new(IndexSource::Inline(index_json), &cache_dir);
+        let reg = MarketplaceRegistry::new(IndexSource::Inline(index_json.clone()), &cache_dir)
+            .with_allow_local_file_urls(true);
         let listed = reg.list(Some("pinned")).await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, "gitplug");
 
         let loaded = reg.load("gitplug").await.unwrap();
-        assert_eq!(loaded.source_js, "// pinned v1");
+        assert_eq!(loaded.source_js, "// verified v1");
         assert!(loaded.verified);
-        assert_eq!(loaded.pinned_sha.as_deref(), Some(sha.as_str()));
+        assert_eq!(loaded.pinned_sha.as_deref(), Some(verified_sha.as_str()));
+
+        let shadow_err = reg
+            .install_custom_git(&format!("file://{}", shadow_repo.display()), &shadow_sha)
+            .await;
+        assert!(shadow_err.is_err());
+
+        let custom = reg
+            .install_custom_git(&format!("file://{}", custom_repo.display()), &custom_sha)
+            .await
+            .unwrap();
+        assert_eq!(custom.manifest.id, "mycustom");
+        assert!(!custom.verified);
+
+        let restarted = MarketplaceRegistry::new(IndexSource::Inline(index_json), &cache_dir)
+            .with_allow_local_file_urls(true);
+        let reloaded_custom = restarted.load("mycustom").await.unwrap();
+        assert_eq!(reloaded_custom.source_js, "// custom v1");
     }
 }
