@@ -151,11 +151,11 @@ export default {
 
 APIs are exposed **only** when declared in `plugin.json` (and enforced on the Rust host boundary):
 
-- **Always available:** `ctx.pluginId`, `ctx.roomId`, `ctx.roomKind`, `ctx.prefix`, `ctx.sender`, `ctx.message`, `ctx.config.get(key)`, `ctx.config.all()`, `ctx.log(msg)`, `ctx.reply(text, opts?)`, `ctx.replyAndBind(text, { sessionId, onlyUserId?, singleUse?, ttlSeconds? })`.
+- **Always available:** `ctx.pluginId`, `ctx.roomId`, `ctx.roomKind`, `ctx.prefix`, `ctx.sender`, `ctx.message`, `ctx.config.get(key)`, `ctx.config.all()`, `ctx.log(msg)`.
 - **`requires.store = true`:** `ctx.store.get(key)`, `ctx.store.set(key, val, ttlSeconds?)`, `ctx.store.delete(key)`, `ctx.store.listKeys(prefix?)`.
 - **`requires.scheduler = true`:** `ctx.schedule.after(secs, name, payload?, opts?)`, `ctx.schedule.at(iso, name, payload?, opts?)`, `ctx.schedule.cron(expr, name, payload?)`, `ctx.schedule.cancel(jobId)`, `ctx.schedule.list()`.
 - **`requires.http = [...]`:** `ctx.http.fetch(url, opts?)`, `ctx.http.get(url, headers?)`, `ctx.http.post(url, body, headers?)`.
-- **`requires.platform`:** `ctx.react(msgId, emoji)` (`reactions`), `ctx.deleteMessage(msgId)` (`delete_message`), `ctx.sendPoll(q, opts, multi?)` (`polls`), `ctx.sendDm(userId, text)` (`dm_initiate`), media via `ctx.reply(text, { media })` (`media_send`).
+- **`requires.platform`:** `ctx.reply(text, opts?)` (`send_text`, plus `reply` for `opts.replyTo`, `mentions` for `opts.mentions`, `media_send` for `opts.media`), `ctx.replyAndBind(text, { sessionId, onlyUserId?, singleUse?, ttlSeconds?, mentions? })` (`send_text` + `reply`, plus `mentions` if used), `ctx.react(msgId, emoji)` (`reactions`), `ctx.deleteMessage(msgId)` (`delete_message`), `ctx.sendPoll(q, opts, multi?)` (`polls`), `ctx.sendDm(userId, text)` (`dm_initiate`).
 
 ---
 
