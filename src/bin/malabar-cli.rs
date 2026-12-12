@@ -10,10 +10,10 @@ use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing_subscriber::EnvFilter;
 
 use malabar_core::{
-    ActionReceipt, AllowAllPolicy, EngineConfig, IncomingMessage, LocalFolderRegistry,
-    MalabarEngine, MemoryPersistence, PersistenceAdapter, PlatformAction, PlatformAdapter,
-    PlatformCapability, Result, RoomEvent, RoomEventKind, RoomKey, RoomKind, SecretBox, Sender,
-    SqlitePersistence,
+    ActionReceipt, AllowAllPolicy, CompositeRegistry, EngineConfig, IncomingMessage, IndexSource,
+    LocalFolderRegistry, MalabarEngine, MarketplaceRegistry, MemoryPersistence, PersistenceAdapter,
+    PlatformAction, PlatformAdapter, PlatformCapability, RegistryAdapter, Result, RoomEvent,
+    RoomEventKind, RoomKey, RoomKind, SecretBox, Sender, SqlitePersistence,
 };
 
 struct CliPlatformAdapter {
@@ -160,14 +160,28 @@ impl SimRole {
 
 struct CliArgs {
     plugins_dir: PathBuf,
+    plugins_dir_explicit: bool,
+    marketplace: Option<String>,
+    cache_dir: PathBuf,
     db_path: Option<PathBuf>,
     in_memory: bool,
     secret_key: String,
     using_default_dev_secret: bool,
 }
 
+fn parse_index_source(src: &str) -> IndexSource {
+    if src.starts_with("https://") || src.starts_with("http://") {
+        IndexSource::Url(src.to_string())
+    } else {
+        IndexSource::File(PathBuf::from(src))
+    }
+}
+
 fn parse_args() -> CliArgs {
     let mut plugins_dir = PathBuf::from("examples/plugins");
+    let mut plugins_dir_explicit = false;
+    let mut marketplace = None;
+    let mut cache_dir = PathBuf::from(".malabar-cache");
     let mut db_path = Some(PathBuf::from(".malabar-cli.db"));
     let mut in_memory = false;
     let (mut secret_key, mut using_default_dev_secret) = match std::env::var("MALABAR_SECRET_KEY") {
@@ -181,6 +195,15 @@ fn parse_args() -> CliArgs {
         match args[i].as_str() {
             "--plugins" if i + 1 < args.len() => {
                 plugins_dir = PathBuf::from(&args[i + 1]);
+                plugins_dir_explicit = true;
+                i += 2;
+            }
+            "--marketplace" if i + 1 < args.len() => {
+                marketplace = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--cache-dir" if i + 1 < args.len() => {
+                cache_dir = PathBuf::from(&args[i + 1]);
                 i += 2;
             }
             "--db" if i + 1 < args.len() => {
@@ -202,10 +225,12 @@ fn parse_args() -> CliArgs {
                 println!(
                     "malabar-cli — Interactive local simulator for malabar-core\n\n\
                      OPTIONS:\n  \
-                     --plugins <dir>       Local plugins directory (default: examples/plugins)\n  \
-                     --db <path>           SQLite database file (default: .malabar-cli.db)\n  \
-                     --memory              Use ephemeral in-memory persistence\n  \
-                     --secret-key <pass>   Master passphrase for AES-256-GCM secret config"
+                     --plugins <dir>          Local plugins directory (default: examples/plugins)\n  \
+                     --marketplace <url|path> Marketplace index.json URL or local file\n  \
+                     --cache-dir <dir>        Git checkout cache directory (default: .malabar-cache)\n  \
+                     --db <path>              SQLite database file (default: .malabar-cli.db)\n  \
+                     --memory                 Use ephemeral in-memory persistence\n  \
+                     --secret-key <pass>      Master passphrase for AES-256-GCM secret config"
                 );
                 std::process::exit(0);
             }
@@ -215,6 +240,9 @@ fn parse_args() -> CliArgs {
 
     CliArgs {
         plugins_dir,
+        plugins_dir_explicit,
+        marketplace,
+        cache_dir,
         db_path,
         in_memory,
         secret_key,
@@ -292,7 +320,28 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         Arc::new(SqlitePersistence::open(&path)?)
     };
 
-    let registry = Arc::new(LocalFolderRegistry::new(&cli.plugins_dir)?);
+    let (registry, registry_summary): (Arc<dyn RegistryAdapter>, String) = match &cli.marketplace {
+        Some(src) => {
+            let market: Arc<dyn RegistryAdapter> = Arc::new(MarketplaceRegistry::new(
+                parse_index_source(src),
+                &cli.cache_dir,
+            ));
+            if cli.plugins_dir_explicit {
+                let local: Arc<dyn RegistryAdapter> =
+                    Arc::new(LocalFolderRegistry::new(&cli.plugins_dir)?);
+                (
+                    Arc::new(CompositeRegistry::new(vec![local, market])),
+                    format!("{} + marketplace ({src})", cli.plugins_dir.display()),
+                )
+            } else {
+                (market, format!("marketplace ({src})"))
+            }
+        }
+        None => (
+            Arc::new(LocalFolderRegistry::new(&cli.plugins_dir)?),
+            cli.plugins_dir.display().to_string(),
+        ),
+    };
     let policy = Arc::new(AllowAllPolicy);
 
     let mut host_admins = HashSet::new();
@@ -323,8 +372,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     println!("║  Malabar Core — Interactive Chat & Plugin Simulator        ║");
     println!("╚════════════════════════════════════════════════════════════╝");
     println!(
-        "Plugins dir: {} | Persistence: {}",
-        cli.plugins_dir.display(),
+        "Registry: {registry_summary} | Persistence: {}",
         if cli.in_memory {
             "in-memory"
         } else {
@@ -524,5 +572,24 @@ async fn dispatch_user_message(
     };
     if let Err(e) = engine.handle_event(ev).await {
         println!("Error: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_index_source_distinguishes_urls_and_files() {
+        assert!(matches!(
+            parse_index_source(
+                "https://raw.githubusercontent.com/snailsquid/malabar-registry/main/index.json"
+            ),
+            IndexSource::Url(_)
+        ));
+        assert!(matches!(
+            parse_index_source("./index.json"),
+            IndexSource::File(_)
+        ));
     }
 }
