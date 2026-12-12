@@ -311,7 +311,12 @@ fn parse_args_from(
                 secret_key = v;
                 using_default_dev_secret = false;
             }
-            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            "-h" | "--help" => {
+                if inline.is_some() {
+                    return Err("--help does not take a value".into());
+                }
+                return Ok(ParseOutcome::Help);
+            }
             other => return Err(format!("unknown argument '{other}' (try --help)")),
         }
     }
@@ -829,7 +834,6 @@ mod tests {
 
         let cache_dir = tmp.path().join("cache");
 
-        // 1. Default local-only mode.
         let local_cli = CliArgs {
             plugins_dir: local_dir.clone(),
             plugins_dir_explicit: true,
@@ -846,7 +850,6 @@ mod tests {
         assert_eq!(list[0].id, "shared");
         assert_eq!(list[0].source_label, "local");
 
-        // 2. Marketplace-only mode (excludes default plugins_dir when not explicit).
         let market_cli = CliArgs {
             plugins_dir: local_dir.clone(),
             plugins_dir_explicit: false,
@@ -863,7 +866,6 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert!(list.iter().all(|p| p.source_label == "marketplace"));
 
-        // 3. Composite mode (local shadows marketplace on duplicate ID, preserves marketplace-only).
         let composite_cli = CliArgs {
             plugins_dir: local_dir,
             plugins_dir_explicit: true,
@@ -883,7 +885,6 @@ mod tests {
         let market_only = list.iter().find(|p| p.id == "market_only").unwrap();
         assert_eq!(market_only.source_label, "marketplace");
 
-        // 4. Fail-fast errors: missing explicit --plugins dir and missing marketplace file.
         let missing_plugins = CliArgs {
             plugins_dir: tmp.path().join("does-not-exist"),
             plugins_dir_explicit: true,
