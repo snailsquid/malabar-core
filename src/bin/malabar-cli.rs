@@ -163,14 +163,17 @@ struct CliArgs {
     db_path: Option<PathBuf>,
     in_memory: bool,
     secret_key: String,
+    using_default_dev_secret: bool,
 }
 
 fn parse_args() -> CliArgs {
     let mut plugins_dir = PathBuf::from("examples/plugins");
     let mut db_path = Some(PathBuf::from(".malabar-cli.db"));
     let mut in_memory = false;
-    let mut secret_key = std::env::var("MALABAR_SECRET_KEY")
-        .unwrap_or_else(|_| "malabar-local-dev-secret-key".to_string());
+    let (mut secret_key, mut using_default_dev_secret) = match std::env::var("MALABAR_SECRET_KEY") {
+        Ok(val) if !val.trim().is_empty() => (val, false),
+        _ => ("malabar-local-dev-passphrase".to_string(), true),
+    };
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -192,6 +195,7 @@ fn parse_args() -> CliArgs {
             }
             "--secret-key" if i + 1 < args.len() => {
                 secret_key = args[i + 1].clone();
+                using_default_dev_secret = false;
                 i += 2;
             }
             "-h" | "--help" => {
@@ -214,7 +218,38 @@ fn parse_args() -> CliArgs {
         db_path,
         in_memory,
         secret_key,
+        using_default_dev_secret,
     }
+}
+
+fn split_meta_args(input: &str, max_parts: usize) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut rest = input.trim();
+    if rest.is_empty() || max_parts == 0 {
+        return parts;
+    }
+    for idx in 0..max_parts {
+        if idx + 1 == max_parts {
+            if !rest.is_empty() {
+                parts.push(rest);
+            }
+            break;
+        }
+        match rest.find(char::is_whitespace) {
+            Some(pos) => {
+                parts.push(&rest[..pos]);
+                rest = rest[pos..].trim_start();
+                if rest.is_empty() {
+                    break;
+                }
+            }
+            None => {
+                parts.push(rest);
+                break;
+            }
+        }
+    }
+    parts
 }
 
 fn print_sim_help() {
@@ -243,6 +278,11 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let cli = parse_args();
+    if !cli.in_memory && cli.using_default_dev_secret {
+        eprintln!(
+            "Warning: using default local dev secret passphrase with persistent SQLite DB; set MALABAR_SECRET_KEY for real secrets."
+        );
+    }
     let persistence: Arc<dyn PersistenceAdapter> = if cli.in_memory {
         Arc::new(MemoryPersistence::new())
     } else {
@@ -318,7 +358,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
 
         if let Some(meta) = trimmed.strip_prefix(':') {
-            let parts: Vec<&str> = meta.splitn(3, char::is_whitespace).collect();
+            let parts = split_meta_args(meta, 3);
             match parts.first().copied().unwrap_or("") {
                 "quit" | "exit" | "q" => break,
                 "help" | "h" => print_sim_help(),
@@ -369,7 +409,6 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                         }
                     };
                     current_user = name.to_string();
-                    current_role = role;
                     if matches!(role, SimRole::HostAdmin)
                         && current_user != "alice"
                         && current_user != "host"
@@ -377,6 +416,9 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                         println!(
                             "Note: host_admin users in this simulator are `alice` and `host`; using room_admin permissions for @{current_user}."
                         );
+                        current_role = SimRole::RoomAdmin;
+                    } else {
+                        current_role = role;
                     }
                     println!(
                         "Switched sender to @{current_user} ({}).",

@@ -49,7 +49,11 @@ export default {
         return;
       }
 
-      const defaultSecs = Number(ctx.config.get("default_duration_secs") || 60);
+      const rawDefault = Number(ctx.config.get("default_duration_secs"));
+      const defaultSecs =
+        Number.isFinite(rawDefault) && rawDefault >= 1
+          ? Math.min(86400, Math.floor(rawDefault))
+          : 60;
       let durationSecs = defaultSecs;
       let rest = trimmed;
 
@@ -70,7 +74,8 @@ export default {
 
       const question = parts[0];
       const options = parts.slice(1, 11);
-      const pollId = "poll-" + Date.now();
+      const pollId =
+        "poll-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
 
       const promptLines = [
         `📊 Poll: ${question}`,

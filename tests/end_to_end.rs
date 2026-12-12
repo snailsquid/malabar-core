@@ -116,7 +116,7 @@ fn make_msg(
 async fn example_greeter_plugin_end_to_end_with_sqlite_and_dm_secret_handoff() {
     let tmp = tempdir().unwrap();
     let db_path = tmp.path().join("greeter.db");
-    let secrets = SecretBox::from_passphrase("e2e-secret-pass").unwrap();
+    let secrets = SecretBox::from_raw_key([0x77; 32]);
 
     let group = RoomKey::new("e2e-1", "e2e", "team-room");
     let dm = RoomKey::new("e2e-1", "e2e", "dm:admin");
@@ -135,7 +135,6 @@ async fn example_greeter_plugin_end_to_end_with_sqlite_and_dm_secret_handoff() {
     let adapter = Arc::new(RecordingAdapter::new());
     engine.register_adapter(adapter.clone());
 
-    // Enable greeter and test defaults
     engine
         .handle_event(make_msg(
             &group,
@@ -160,7 +159,6 @@ async fn example_greeter_plugin_end_to_end_with_sqlite_and_dm_secret_handoff() {
         .unwrap();
     assert_eq!(adapter.messages().last().unwrap(), "Hello, bob.");
 
-    // Configure greeting + excited boolean
     engine
         .handle_event(make_msg(
             &group,
@@ -196,7 +194,6 @@ async fn example_greeter_plugin_end_to_end_with_sqlite_and_dm_secret_handoff() {
         .unwrap();
     assert_eq!(adapter.messages().last().unwrap(), "Howdy, team!! 🎉");
 
-    // MemberJoin passive hook triggers greeter
     engine
         .handle_event(RoomEvent {
             room: group.clone(),
@@ -211,7 +208,6 @@ async fn example_greeter_plugin_end_to_end_with_sqlite_and_dm_secret_handoff() {
         .unwrap();
     assert!(adapter.messages().last().unwrap().contains("Howdy, Dana!!"));
 
-    // Secret VIP token via DM handoff
     engine
         .handle_event(make_msg(
             &group,
@@ -285,7 +281,6 @@ async fn example_quickpoll_plugin_end_to_end_with_quoted_replies_and_scheduler_r
         let adapter = Arc::new(RecordingAdapter::new());
         engine.register_adapter(adapter.clone());
 
-        // quickpoll is group_only -> rejected in DM
         engine
             .handle_event(make_msg(
                 &dm,
@@ -305,7 +300,6 @@ async fn example_quickpoll_plugin_end_to_end_with_quoted_replies_and_scheduler_r
                 .contains("group chats only")
         );
 
-        // Enable in group and start a 5-second poll
         engine
             .handle_event(make_msg(
                 &group,
@@ -332,7 +326,6 @@ async fn example_quickpoll_plugin_end_to_end_with_quoted_replies_and_scheduler_r
         assert!(prompt.contains("Lunch today?"));
         let poll_msg_id = adapter.last_id();
 
-        // Alice votes 1 (Ramen), Bob votes 2 (Tacos), Alice changes vote to 2 (Tacos)
         engine
             .handle_event(make_msg(
                 &group,
@@ -375,7 +368,6 @@ async fn example_quickpoll_plugin_end_to_end_with_quoted_replies_and_scheduler_r
         poll_msg_id
     };
 
-    // Simulate process restart by reopening SQLite DB from disk and firing the persisted scheduler job!
     let persistence2 = Arc::new(SqlitePersistence::open(&db_path).unwrap());
     let registry2 = Arc::new(LocalFolderRegistry::new(examples_dir()).unwrap());
     let engine2 = MalabarEngine::new(
@@ -387,7 +379,6 @@ async fn example_quickpoll_plugin_end_to_end_with_quoted_replies_and_scheduler_r
     let adapter2 = Arc::new(RecordingAdapter::new());
     engine2.register_adapter(adapter2.clone());
 
-    // Advance clock past the 5s timer -> persisted close_poll job fires!
     let fired = engine2
         .tick_scheduler(Utc::now() + Duration::seconds(10))
         .await
@@ -398,7 +389,6 @@ async fn example_quickpoll_plugin_end_to_end_with_quoted_replies_and_scheduler_r
     assert!(closing.contains("Poll closed: Lunch today? (2 votes)"));
     assert!(closing.contains("2. Tacos — 2 (100%)"));
 
-    // Quoting the poll message after close informs the user it's closed
     engine2
         .handle_event(make_msg(
             &group,
