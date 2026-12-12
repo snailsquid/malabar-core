@@ -14,13 +14,14 @@ use crate::types::{
 };
 use crate::{CoreError, Result};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS room_settings (
     room_id   TEXT PRIMARY KEY,
     prefix    TEXT NOT NULL,
-    room_kind TEXT
+    room_kind TEXT,
+    timezone  TEXT NOT NULL DEFAULT 'UTC'
 );
 
 CREATE TABLE IF NOT EXISTS room_plugins (
@@ -150,16 +151,23 @@ impl SqlitePersistence {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(db_err)?;
         if current_version < SCHEMA_VERSION {
-            let has_room_kind: bool = conn
+            let existing_cols: Vec<String> = conn
                 .prepare("PRAGMA table_info(room_settings)")
                 .map_err(db_err)?
                 .query_map([], |row| row.get::<_, String>(1))
                 .map_err(db_err)?
                 .filter_map(std::result::Result::ok)
-                .any(|col| col == "room_kind");
-            if !has_room_kind {
+                .collect();
+            if !existing_cols.iter().any(|col| col == "room_kind") {
                 conn.execute("ALTER TABLE room_settings ADD COLUMN room_kind TEXT", [])
                     .map_err(db_err)?;
+            }
+            if !existing_cols.iter().any(|col| col == "timezone") {
+                conn.execute(
+                    "ALTER TABLE room_settings ADD COLUMN timezone TEXT NOT NULL DEFAULT 'UTC'",
+                    [],
+                )
+                .map_err(db_err)?;
             }
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(db_err)?;
@@ -294,18 +302,19 @@ impl PersistenceAdapter for SqlitePersistence {
     async fn get_room_settings(&self, room_id: &str) -> Result<RoomSettings> {
         let room_id = room_id.to_string();
         self.run(move |conn| {
-            let row: Option<(String, Option<String>)> = conn
+            let row: Option<(String, Option<String>, String)> = conn
                 .query_row(
-                    "SELECT prefix, room_kind FROM room_settings WHERE room_id = ?1",
+                    "SELECT prefix, room_kind, timezone FROM room_settings WHERE room_id = ?1",
                     params![room_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .map_err(db_err)?;
             Ok(match row {
-                Some((prefix, kind_raw)) => RoomSettings {
+                Some((prefix, kind_raw, timezone)) => RoomSettings {
                     prefix,
                     room_kind: kind_raw.as_deref().and_then(decode_room_kind),
+                    timezone,
                 },
                 None => RoomSettings::default(),
             })
@@ -337,6 +346,22 @@ impl PersistenceAdapter for SqlitePersistence {
                 "INSERT INTO room_settings (room_id, prefix, room_kind) VALUES (?1, ?2, ?3)
                  ON CONFLICT(room_id) DO UPDATE SET room_kind = excluded.room_kind",
                 params![room_id, default_prefix, kind_str],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn set_room_timezone(&self, room_id: &str, timezone: &str) -> Result<()> {
+        let room_id = room_id.to_string();
+        let timezone = timezone.to_string();
+        let default_prefix = RoomSettings::default().prefix;
+        self.run(move |conn| {
+            conn.execute(
+                "INSERT INTO room_settings (room_id, prefix, timezone) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(room_id) DO UPDATE SET timezone = excluded.timezone",
+                params![room_id, default_prefix, timezone],
             )
             .map_err(db_err)?;
             Ok(())
@@ -941,6 +966,26 @@ impl PersistenceAdapter for SqlitePersistence {
                 .map_err(db_err)?;
             let rows = stmt
                 .query_map(params![room_id, plugin_id], row_to_job)
+                .map_err(db_err)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_err)
+        })
+        .await
+    }
+
+    async fn list_room_jobs(&self, room_id: &str) -> Result<Vec<ScheduledJob>> {
+        let room_id = room_id.to_string();
+        self.run(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT room_id, plugin_id, job_id, name, payload_json, schedule_json, next_run_at_ms, paused
+                     FROM scheduled_jobs
+                     WHERE room_id = ?1
+                     ORDER BY next_run_at_ms ASC, job_id ASC",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![room_id], row_to_job)
                 .map_err(db_err)?;
             rows.collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(db_err)

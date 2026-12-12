@@ -40,6 +40,7 @@ pub trait PersistenceAdapter: Send + Sync {
     async fn get_room_settings(&self, room_id: &str) -> Result<RoomSettings>;
     async fn set_room_prefix(&self, room_id: &str, prefix: &str) -> Result<()>;
     async fn set_room_kind(&self, room_id: &str, kind: RoomKind) -> Result<()>;
+    async fn set_room_timezone(&self, room_id: &str, timezone: &str) -> Result<()>;
 
     async fn get_room_plugin(
         &self,
@@ -110,6 +111,7 @@ pub trait PersistenceAdapter: Send + Sync {
 
     async fn upsert_job(&self, job: &ScheduledJob) -> Result<()>;
     async fn list_jobs(&self, room_id: &str, plugin_id: &str) -> Result<Vec<ScheduledJob>>;
+    async fn list_room_jobs(&self, room_id: &str) -> Result<Vec<ScheduledJob>>;
     async fn delete_job(&self, room_id: &str, plugin_id: &str, job_id: &str) -> Result<bool>;
     async fn set_jobs_paused(&self, room_id: &str, plugin_id: &str, paused: bool) -> Result<()>;
     async fn due_jobs(&self, now: DateTime<Utc>) -> Result<Vec<ScheduledJob>>;

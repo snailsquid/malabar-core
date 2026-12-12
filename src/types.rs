@@ -80,11 +80,19 @@ pub struct Sender {
     pub is_platform_admin: bool,
 }
 
+pub const DEFAULT_ROOM_TIMEZONE: &str = "UTC";
+
+fn default_room_timezone() -> String {
+    DEFAULT_ROOM_TIMEZONE.to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomSettings {
     pub prefix: String,
     #[serde(default)]
     pub room_kind: Option<RoomKind>,
+    #[serde(default = "default_room_timezone")]
+    pub timezone: String,
 }
 
 impl Default for RoomSettings {
@@ -92,6 +100,7 @@ impl Default for RoomSettings {
         Self {
             prefix: "!".to_string(),
             room_kind: None,
+            timezone: DEFAULT_ROOM_TIMEZONE.to_string(),
         }
     }
 }
@@ -602,5 +611,14 @@ mod tests {
 
         m.entry = "dist/index.js".into();
         assert!(m.validate().is_ok());
+    }
+
+    #[test]
+    fn room_settings_deserializes_legacy_payload_without_timezone_as_utc() {
+        let legacy: RoomSettings =
+            serde_json::from_str(r#"{"prefix":"/","room_kind":"group"}"#).unwrap();
+        assert_eq!(legacy.prefix, "/");
+        assert_eq!(legacy.room_kind, Some(RoomKind::Group));
+        assert_eq!(legacy.timezone, DEFAULT_ROOM_TIMEZONE);
     }
 }

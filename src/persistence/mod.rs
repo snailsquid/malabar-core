@@ -14,7 +14,7 @@ mod tests {
     use crate::ports::PersistenceAdapter;
     use crate::types::{
         AuditEntry, DmSecretHandoff, JobSchedule, ReplySession, RoomKind, RoomPluginState,
-        ScheduledJob,
+        RoomSettings, ScheduledJob,
     };
 
     use super::{MemoryPersistence, SqlitePersistence};
@@ -24,13 +24,47 @@ mod tests {
             .timestamp_millis_opt(Utc::now().timestamp_millis())
             .unwrap();
 
-        assert_eq!(store.get_room_settings("room-a").await.unwrap().prefix, "!");
+        let default_settings = RoomSettings::default();
+        assert_eq!(
+            store.get_room_settings("room-a").await.unwrap(),
+            default_settings
+        );
         store.set_room_prefix("room-a", "/").await.unwrap();
         store.set_room_kind("room-a", RoomKind::Dm).await.unwrap();
+        store
+            .set_room_timezone("room-a", "Asia/Jakarta")
+            .await
+            .unwrap();
         let settings = store.get_room_settings("room-a").await.unwrap();
         assert_eq!(settings.prefix, "/");
         assert_eq!(settings.room_kind, Some(RoomKind::Dm));
-        assert_eq!(store.get_room_settings("room-b").await.unwrap().prefix, "!");
+        assert_eq!(settings.timezone, "Asia/Jakarta");
+
+        // Updating prefix or room_kind must preserve timezone.
+        store.set_room_prefix("room-a", "?").await.unwrap();
+        store
+            .set_room_kind("room-a", RoomKind::Group)
+            .await
+            .unwrap();
+        let settings = store.get_room_settings("room-a").await.unwrap();
+        assert_eq!(settings.prefix, "?");
+        assert_eq!(settings.room_kind, Some(RoomKind::Group));
+        assert_eq!(settings.timezone, "Asia/Jakarta");
+
+        // Upserting timezone on a room with no row yet preserves default prefix and room_kind.
+        store
+            .set_room_timezone("room-tz-only", "America/New_York")
+            .await
+            .unwrap();
+        let tz_only = store.get_room_settings("room-tz-only").await.unwrap();
+        assert_eq!(tz_only.prefix, default_settings.prefix);
+        assert_eq!(tz_only.room_kind, None);
+        assert_eq!(tz_only.timezone, "America/New_York");
+
+        assert_eq!(
+            store.get_room_settings("room-b").await.unwrap(),
+            default_settings
+        );
 
         let p1 = RoomPluginState {
             room_id: "room-a".into(),
@@ -209,6 +243,8 @@ mod tests {
             paused: false,
         };
         store.upsert_job(&job).await.unwrap();
+        assert_eq!(store.list_room_jobs("room-a").await.unwrap().len(), 1);
+        assert!(store.list_room_jobs("room-b").await.unwrap().is_empty());
         assert_eq!(store.due_jobs(now).await.unwrap().len(), 1);
 
         let next = now + Duration::hours(1);
@@ -363,6 +399,10 @@ mod tests {
                 .await
                 .unwrap();
             store
+                .set_room_timezone("room-restart", "Asia/Jakarta")
+                .await
+                .unwrap();
+            store
                 .set_config("room-restart", "poll", "default_mins", json!(15))
                 .await
                 .unwrap();
@@ -391,6 +431,7 @@ mod tests {
         let rs = reopened.get_room_settings("room-restart").await.unwrap();
         assert_eq!(rs.prefix, "?");
         assert_eq!(rs.room_kind, Some(RoomKind::Dm));
+        assert_eq!(rs.timezone, "Asia/Jakarta");
         assert_eq!(
             reopened
                 .get_config("room-restart", "poll", "default_mins")
@@ -408,5 +449,41 @@ mod tests {
         let jobs = reopened.list_jobs("room-restart", "poll").await.unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].job_id, "persist-job");
+    }
+
+    #[tokio::test]
+    async fn sqlite_migrates_pre_timezone_schema_with_utc_default() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v2.db");
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE room_settings (
+                     room_id   TEXT PRIMARY KEY,
+                     prefix    TEXT NOT NULL,
+                     room_kind TEXT
+                 );
+                 INSERT INTO room_settings (room_id, prefix, room_kind)
+                 VALUES ('legacy-room', '/', 'group');
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+
+        let store = SqlitePersistence::open(&db_path).unwrap();
+        let settings = store.get_room_settings("legacy-room").await.unwrap();
+        assert_eq!(settings.prefix, "/");
+        assert_eq!(settings.room_kind, Some(RoomKind::Group));
+        assert_eq!(settings.timezone, "UTC");
+
+        store
+            .set_room_timezone("legacy-room", "Europe/London")
+            .await
+            .unwrap();
+        let updated = store.get_room_settings("legacy-room").await.unwrap();
+        assert_eq!(updated.prefix, "/");
+        assert_eq!(updated.room_kind, Some(RoomKind::Group));
+        assert_eq!(updated.timezone, "Europe/London");
     }
 }

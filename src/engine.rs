@@ -4,6 +4,7 @@ use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
+use chrono_tz::Tz;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
@@ -16,7 +17,10 @@ use crate::runtime::{
     BindSessionOptions, InvocationContext, PluginHostBridge, PluginInvocation, PluginRuntime,
     ReplyOptions, SenderMeta,
 };
-use crate::scheduler::{RecoveryDisposition, classify_missed_job, parse_cron_next};
+use crate::scheduler::{
+    RecoveryDisposition, classify_missed_job_in_tz, parse_cron_next_in_tz, resolve_timezone,
+    utc_offset_minutes_at,
+};
 use crate::secrets::SecretBox;
 use crate::types::{
     AuditEntry, HookKind, IncomingMessage, JobSchedule, LoadedPlugin, PlatformAction, ReplySession,
@@ -164,7 +168,10 @@ impl MalabarEngine {
         }
 
         match &event.kind {
-            RoomEventKind::Message(msg) => self.handle_message(&event, msg, &settings.prefix).await,
+            RoomEventKind::Message(msg) => {
+                self.handle_message(&event, msg, &settings.prefix, &settings.timezone)
+                    .await
+            }
             RoomEventKind::MemberJoin {
                 user_id,
                 display_name,
@@ -236,6 +243,7 @@ impl MalabarEngine {
         event: &RoomEvent,
         msg: &IncomingMessage,
         prefix: &str,
+        timezone: &str,
     ) -> Result<()> {
         let room_id = event.room.canonical_id();
         let role = self.resolve_role(&event.room, event.room_kind, &msg.sender);
@@ -285,6 +293,7 @@ impl MalabarEngine {
                         &event.room,
                         event.room_kind,
                         prefix,
+                        timezone,
                         &plugin_state,
                         &loaded,
                     )
@@ -303,6 +312,7 @@ impl MalabarEngine {
                     &event.room,
                     event.room_kind,
                     prefix,
+                    timezone,
                     &loaded,
                     inv,
                     Some(sender_meta(&msg.sender, role)),
@@ -333,7 +343,14 @@ impl MalabarEngine {
                 && let Ok(loaded) = self.registry.load(&peeked.plugin_id).await
             {
                 if self
-                    .ensure_version_synced(&event.room, event.room_kind, prefix, &state, &loaded)
+                    .ensure_version_synced(
+                        &event.room,
+                        event.room_kind,
+                        prefix,
+                        timezone,
+                        &state,
+                        &loaded,
+                    )
                     .await?
                     && let Some(session) = self
                         .persistence
@@ -349,6 +366,7 @@ impl MalabarEngine {
                         &event.room,
                         event.room_kind,
                         prefix,
+                        timezone,
                         &loaded,
                         inv,
                         Some(sender_meta(&msg.sender, role)),
@@ -447,6 +465,7 @@ impl MalabarEngine {
                     &event.room,
                     event.room_kind,
                     &settings.prefix,
+                    &settings.timezone,
                     &state,
                     &loaded,
                 )
@@ -463,6 +482,7 @@ impl MalabarEngine {
                     &event.room,
                     event.room_kind,
                     &settings.prefix,
+                    &settings.timezone,
                     &loaded,
                     inv,
                     sender.clone(),
@@ -479,6 +499,7 @@ impl MalabarEngine {
         room: &RoomKey,
         room_kind: RoomKind,
         prefix: &str,
+        timezone: &str,
         state: &RoomPluginState,
         loaded: &LoadedPlugin,
     ) -> Result<bool> {
@@ -508,11 +529,14 @@ impl MalabarEngine {
         }
 
         let config_map = self.load_decrypted_config(&room_id, loaded).await?;
+        let tz = resolve_timezone(timezone);
         let inv_ctx = InvocationContext {
             plugin_id: loaded.manifest.id.clone(),
             room_id: room_id.clone(),
             room_kind,
             prefix: prefix.to_string(),
+            timezone: tz.name().to_string(),
+            utc_offset_minutes: utc_offset_minutes_at(tz, Utc::now()),
             sender: None,
             message: None,
             config: config_map,
@@ -615,7 +639,14 @@ impl MalabarEngine {
             let room_kind = settings.room_kind.unwrap_or(RoomKind::Group);
             let old = st.installed_version.clone();
             let ok = self
-                .ensure_version_synced(&room_key, room_kind, &settings.prefix, &st, &loaded)
+                .ensure_version_synced(
+                    &room_key,
+                    room_kind,
+                    &settings.prefix,
+                    &settings.timezone,
+                    &st,
+                    &loaded,
+                )
                 .await?;
             if ok {
                 notes.push(format!(
@@ -638,6 +669,7 @@ impl MalabarEngine {
         room: &RoomKey,
         room_kind: RoomKind,
         prefix: &str,
+        timezone: &str,
         loaded: &LoadedPlugin,
         invocation: PluginInvocation,
         sender: Option<SenderMeta>,
@@ -646,11 +678,14 @@ impl MalabarEngine {
     ) -> Result<()> {
         let room_id = room.canonical_id();
         let config_map = self.load_decrypted_config(&room_id, loaded).await?;
+        let tz = resolve_timezone(timezone);
         let inv_ctx = InvocationContext {
             plugin_id: loaded.manifest.id.clone(),
             room_id: room_id.clone(),
             room_kind,
             prefix: prefix.to_string(),
+            timezone: tz.name().to_string(),
+            utc_offset_minutes: utc_offset_minutes_at(tz, Utc::now()),
             sender,
             message,
             config: config_map,
@@ -819,13 +854,71 @@ impl MalabarEngine {
         }))
     }
 
+    async fn room_tz_cached(&self, cache: &mut HashMap<String, Tz>, room_id: &str) -> Result<Tz> {
+        if let Some(&tz) = cache.get(room_id) {
+            return Ok(tz);
+        }
+        let settings = self.persistence.get_room_settings(room_id).await?;
+        let tz = resolve_timezone(&settings.timezone);
+        cache.insert(room_id.to_string(), tz);
+        Ok(tz)
+    }
+
+    pub(crate) async fn recompute_room_cron_jobs(
+        &self,
+        room_id: &str,
+        tz: Tz,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        let _guard = self.scheduler_lock.lock().await;
+        let jobs = self.persistence.list_room_jobs(room_id).await?;
+        let mut updated = 0;
+        for job in jobs {
+            if job.paused {
+                continue;
+            }
+            if let JobSchedule::Cron { expr } = &job.schedule {
+                match parse_cron_next_in_tz(expr, now, tz) {
+                    Ok(next_run_at) => {
+                        self.persistence
+                            .update_job_next_run(
+                                &job.room_id,
+                                &job.plugin_id,
+                                &job.job_id,
+                                next_run_at,
+                            )
+                            .await?;
+                        updated += 1;
+                    }
+                    Err(err) => {
+                        self.record_scheduler_job_error(&job, &err, now).await;
+                    }
+                }
+            }
+        }
+        Ok(updated)
+    }
+
     pub async fn recover_missed_jobs(&self, now: DateTime<Utc>) -> Result<usize> {
         let _guard = self.scheduler_lock.lock().await;
         let overdue = self.persistence.due_jobs(now).await?;
         let mut fired_catchups = 0;
+        let mut tz_cache: HashMap<String, Tz> = HashMap::new();
 
         for job in overdue {
-            let disposition = match classify_missed_job(&job, now) {
+            let tz = match &job.schedule {
+                JobSchedule::Cron { .. } => {
+                    match self.room_tz_cached(&mut tz_cache, &job.room_id).await {
+                        Ok(tz) => tz,
+                        Err(err) => {
+                            self.record_scheduler_job_error(&job, &err, now).await;
+                            continue;
+                        }
+                    }
+                }
+                JobSchedule::OneShot { .. } => Tz::UTC,
+            };
+            let disposition = match classify_missed_job_in_tz(&job, now, tz) {
                 Ok(d) => d,
                 Err(err) => {
                     self.record_scheduler_job_error(&job, &err, now).await;
@@ -930,11 +1023,12 @@ impl MalabarEngine {
         let _guard = self.scheduler_lock.lock().await;
         let due = self.persistence.due_jobs(now).await?;
         let mut executed = 0;
+        let mut tz_cache: HashMap<String, Tz> = HashMap::new();
 
         for job in due {
             match &job.schedule {
                 JobSchedule::OneShot { .. } => {
-                    let disposition = match classify_missed_job(&job, now) {
+                    let disposition = match classify_missed_job_in_tz(&job, now, Tz::UTC) {
                         Ok(d) => d,
                         Err(err) => {
                             self.record_scheduler_job_error(&job, &err, now).await;
@@ -999,7 +1093,14 @@ impl MalabarEngine {
                     }
                 }
                 JobSchedule::Cron { expr } => {
-                    let next = match parse_cron_next(expr, now) {
+                    let tz = match self.room_tz_cached(&mut tz_cache, &job.room_id).await {
+                        Ok(tz) => tz,
+                        Err(err) => {
+                            self.record_scheduler_job_error(&job, &err, now).await;
+                            continue;
+                        }
+                    };
+                    let next = match parse_cron_next_in_tz(expr, now, tz) {
                         Ok(n) => n,
                         Err(err) => {
                             self.record_scheduler_job_error(&job, &err, now).await;
@@ -1132,7 +1233,14 @@ impl MalabarEngine {
         let room_kind = settings.room_kind.unwrap_or(RoomKind::Group);
 
         if !self
-            .ensure_version_synced(&room_key, room_kind, &settings.prefix, &state, &loaded)
+            .ensure_version_synced(
+                &room_key,
+                room_kind,
+                &settings.prefix,
+                &settings.timezone,
+                &state,
+                &loaded,
+            )
             .await?
         {
             return Ok(false);
@@ -1147,6 +1255,7 @@ impl MalabarEngine {
             &room_key,
             room_kind,
             &settings.prefix,
+            &settings.timezone,
             &loaded,
             inv,
             None,
@@ -1382,7 +1491,9 @@ impl PluginHostBridge for EngineHostBridge {
     }
 
     async fn schedule_cron(&self, expr: String, name: String, payload: Value) -> Result<String> {
-        let next_run_at = parse_cron_next(&expr, Utc::now())?;
+        let settings = self.persistence.get_room_settings(&self.room_id).await?;
+        let tz = resolve_timezone(&settings.timezone);
+        let next_run_at = parse_cron_next_in_tz(&expr, Utc::now(), tz)?;
         self.upsert_scheduled_job(name, payload, JobSchedule::Cron { expr }, next_run_at)
             .await
     }
@@ -2813,5 +2924,375 @@ mod tests {
             .await
             .unwrap();
         assert!(adapter.messages().last().unwrap().contains("Enabled `one`"));
+    }
+
+    #[tokio::test]
+    async fn timezone_control_plane_rbac_validation_help_and_live_cron_recomputation() {
+        use chrono::TimeZone;
+
+        let mut reg = PreBundledRegistry::new();
+        reg.register_inline(
+            &json!({
+                "id": "clock", "name": "Clock", "version": "1.0.0", "entry": "index.js",
+                "commands": [
+                    {"name": "tzinfo", "description": "show ctx timezone"},
+                    {"name": "mkjobs", "description": "create cron and at jobs"}
+                ],
+                "requires": { "platform": ["send_text"], "scheduler": true }
+            })
+            .to_string(),
+            r#"export default {
+                commands: {
+                    tzinfo(ctx) {
+                        const utc = ctx.time.toUtc("2026-07-15T09:00");
+                        const local = ctx.time.toLocal("2026-07-15T02:00:00Z");
+                        ctx.reply(JSON.stringify({
+                            timezone: ctx.timezone,
+                            offset: ctx.utcOffsetMinutes,
+                            utc,
+                            localHour: local.hour,
+                            localIso: local.iso
+                        }));
+                    },
+                    mkjobs(ctx) {
+                        const cronId = ctx.schedule.cron("0 8 * * *", "morning", { kind: "cron" });
+                        const atId = ctx.schedule.at("2030-01-01T12:00:00Z", "fixed", { kind: "at" });
+                        ctx.reply(JSON.stringify({ cronId, atId }));
+                    }
+                },
+                onSchedule(ctx, job) {
+                    ctx.reply("fired:" + job.name + ":" + ctx.timezone);
+                }
+            };"#,
+            true,
+        )
+        .unwrap();
+
+        let (engine, adapter, group, _) = setup_engine(reg, &[PlatformCapability::SendText]);
+        let other_group = RoomKey::new("sim-1", "simulator", "group-other");
+        let default_prefix = crate::types::RoomSettings::default().prefix;
+
+        // Help mentions <prefix>timezone dynamically with the default prefix.
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "bob",
+                false,
+                &format!("{default_prefix}help"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(
+            adapter
+                .messages()
+                .last()
+                .unwrap()
+                .contains(&format!("`{default_prefix}timezone`"))
+        );
+
+        // Anyone can view current room timezone (defaults to UTC).
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "bob",
+                false,
+                &format!("{default_prefix}timezone"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(adapter.messages().last().unwrap().contains("`UTC`"));
+
+        // Non-admin cannot change timezone.
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "bob",
+                false,
+                &format!("{default_prefix}timezone Asia/Jakarta"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(adapter.messages().last().unwrap().contains("Room Admins"));
+        assert_eq!(
+            engine
+                .persistence()
+                .get_room_settings(&group.canonical_id())
+                .await
+                .unwrap()
+                .timezone,
+            "UTC"
+        );
+
+        // Extra arguments rejected with usage message.
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "admin",
+                true,
+                &format!("{default_prefix}timezone Asia/Jakarta extra"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(adapter.messages().last().unwrap().contains("Usage:"));
+
+        // Invalid timezone values rejected cleanly.
+        for bad in ["Mars/Olympus", "GMT+7"] {
+            engine
+                .handle_event(msg_event(
+                    &group,
+                    RoomKind::Group,
+                    "admin",
+                    true,
+                    &format!("{default_prefix}timezone {bad}"),
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert!(
+                adapter
+                    .messages()
+                    .last()
+                    .unwrap()
+                    .contains("Invalid IANA timezone"),
+                "expected '{bad}' to be rejected"
+            );
+        }
+
+        // Enable plugin in both rooms and schedule cron + at jobs while rooms are on UTC.
+        for room in [&group, &other_group] {
+            engine
+                .handle_event(msg_event(
+                    room,
+                    RoomKind::Group,
+                    "admin",
+                    true,
+                    &format!("{default_prefix}enable clock"),
+                    None,
+                ))
+                .await
+                .unwrap();
+            engine
+                .handle_event(msg_event(
+                    room,
+                    RoomKind::Group,
+                    "bob",
+                    false,
+                    &format!("{default_prefix}mkjobs"),
+                    None,
+                ))
+                .await
+                .unwrap();
+        }
+
+        // Also insert a paused cron job in `group` to verify paused jobs are left untouched.
+        let paused_next = Utc.with_ymd_and_hms(2028, 5, 1, 8, 0, 0).unwrap();
+        engine
+            .persistence()
+            .upsert_job(&ScheduledJob {
+                job_id: "paused-cron".into(),
+                room_id: group.canonical_id(),
+                plugin_id: "clock".into(),
+                name: "paused_morning".into(),
+                payload: json!({}),
+                schedule: JobSchedule::Cron {
+                    expr: "0 8 * * *".into(),
+                },
+                next_run_at: paused_next,
+                paused: true,
+            })
+            .await
+            .unwrap();
+
+        let before_other = engine
+            .persistence()
+            .list_jobs(&other_group.canonical_id(), "clock")
+            .await
+            .unwrap();
+        let other_cron_before = before_other
+            .iter()
+            .find(|j| j.name == "morning")
+            .unwrap()
+            .next_run_at;
+        let before_group = engine
+            .persistence()
+            .list_jobs(&group.canonical_id(), "clock")
+            .await
+            .unwrap();
+        let group_at_before = before_group
+            .iter()
+            .find(|j| j.name == "fixed")
+            .unwrap()
+            .next_run_at;
+
+        // Change prefix to `/` and verify help & timezone use the new prefix dynamically.
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "admin",
+                true,
+                &format!("{default_prefix}prefix /"),
+                None,
+            ))
+            .await
+            .unwrap();
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "bob",
+                false,
+                "/help",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(adapter.messages().last().unwrap().contains("`/timezone`"));
+
+        // Built-in `timezone` cannot be aliased.
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "admin",
+                true,
+                "/alias timezone clock:tzinfo",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(
+            adapter
+                .messages()
+                .last()
+                .unwrap()
+                .contains("Cannot alias built-in command")
+        );
+
+        // Update room timezone to Asia/Jakarta (UTC+7).
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "admin",
+                true,
+                "/timezone Asia/Jakarta",
+                None,
+            ))
+            .await
+            .unwrap();
+        let tz_reply = adapter.messages().last().unwrap().clone();
+        assert!(tz_reply.contains("`Asia/Jakarta`"));
+        assert!(tz_reply.contains("Recomputed 1 active cron schedule."));
+
+        // Verify live cron recomputation:
+        // - Active cron "0 8 * * *" in `group` now schedules at 01:00 UTC (08:00 Asia/Jakarta).
+        // - One-shot `at` job is untouched.
+        // - Paused cron job is untouched.
+        // - Other room's cron job is untouched.
+        let after_group = engine
+            .persistence()
+            .list_jobs(&group.canonical_id(), "clock")
+            .await
+            .unwrap();
+        let group_cron_after = after_group.iter().find(|j| j.name == "morning").unwrap();
+        assert_eq!(
+            group_cron_after
+                .next_run_at
+                .with_timezone(&chrono_tz::Asia::Jakarta)
+                .format("%H:%M")
+                .to_string(),
+            "08:00"
+        );
+        assert_eq!(
+            group_cron_after.next_run_at.format("%H:%M").to_string(),
+            "01:00"
+        );
+
+        let group_at_after = after_group.iter().find(|j| j.name == "fixed").unwrap();
+        assert_eq!(group_at_after.next_run_at, group_at_before);
+
+        let group_paused_after = after_group
+            .iter()
+            .find(|j| j.job_id == "paused-cron")
+            .unwrap();
+        assert_eq!(group_paused_after.next_run_at, paused_next);
+
+        let after_other = engine
+            .persistence()
+            .list_jobs(&other_group.canonical_id(), "clock")
+            .await
+            .unwrap();
+        assert_eq!(
+            after_other
+                .iter()
+                .find(|j| j.name == "morning")
+                .unwrap()
+                .next_run_at,
+            other_cron_before
+        );
+
+        // Plugin invocation sees updated ctx.timezone, ctx.utcOffsetMinutes, and ctx.time helpers.
+        engine
+            .handle_event(msg_event(
+                &group,
+                RoomKind::Group,
+                "bob",
+                false,
+                "/tzinfo",
+                None,
+            ))
+            .await
+            .unwrap();
+        let info: Value = serde_json::from_str(adapter.messages().last().unwrap()).unwrap();
+        assert_eq!(info["timezone"], json!("Asia/Jakarta"));
+        assert_eq!(info["offset"], json!(420));
+        assert_eq!(info["utc"], json!("2026-07-15T02:00:00Z"));
+        assert_eq!(info["localHour"], json!(9));
+        assert_eq!(info["localIso"], json!("2026-07-15T09:00:00+07:00"));
+
+        // Tick scheduler when the Jakarta cron job is due: fires with ctx.timezone = Asia/Jakarta
+        // and reschedules to the next day at 08:00 Asia/Jakarta (01:00 UTC).
+        let fire_at = group_cron_after.next_run_at;
+        let fired = engine.tick_scheduler(fire_at).await.unwrap();
+        assert_eq!(fired, 1);
+        assert_eq!(
+            adapter.messages().last().unwrap(),
+            "fired:morning:Asia/Jakarta"
+        );
+        let rescheduled = engine
+            .persistence()
+            .list_jobs(&group.canonical_id(), "clock")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|j| j.name == "morning")
+            .unwrap();
+        assert_eq!(rescheduled.next_run_at, fire_at + Duration::hours(24));
+
+        // Missed-job recovery also advances cron in the room's timezone (not UTC).
+        let recovery_now = fire_at + Duration::days(3) + Duration::minutes(30); // 01:30 UTC == 08:30 WIB
+        let catchups = engine.recover_missed_jobs(recovery_now).await.unwrap();
+        assert_eq!(catchups, 0);
+        let recovered = engine
+            .persistence()
+            .list_jobs(&group.canonical_id(), "clock")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|j| j.name == "morning")
+            .unwrap();
+        assert_eq!(
+            recovered.next_run_at,
+            fire_at + Duration::days(4) // next day 08:00 WIB == 01:00 UTC
+        );
     }
 }
