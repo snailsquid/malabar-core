@@ -76,6 +76,15 @@ impl PersistenceAdapter for MemoryPersistence {
         Ok(())
     }
 
+    async fn set_room_timezone(&self, room_id: &str, timezone: &str) -> Result<()> {
+        let mut s = self.write_state()?;
+        s.room_settings
+            .entry(room_id.to_string())
+            .or_default()
+            .timezone = timezone.to_string();
+        Ok(())
+    }
+
     async fn get_room_plugin(
         &self,
         room_id: &str,
@@ -364,6 +373,22 @@ impl PersistenceAdapter for MemoryPersistence {
             .jobs
             .values()
             .filter(|j| j.room_id == room_id && j.plugin_id == plugin_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.next_run_at
+                .cmp(&b.next_run_at)
+                .then_with(|| a.job_id.cmp(&b.job_id))
+        });
+        Ok(out)
+    }
+
+    async fn list_room_jobs(&self, room_id: &str) -> Result<Vec<ScheduledJob>> {
+        let s = self.read_state()?;
+        let mut out: Vec<_> = s
+            .jobs
+            .values()
+            .filter(|j| j.room_id == room_id)
             .cloned()
             .collect();
         out.sort_by(|a, b| {
